@@ -1,0 +1,9 @@
+build/
+*.o
+*.obj
+*.exe
+*.pdb
+*.ilk
+*.dSYM/
+compile_commands.json
+.cache/

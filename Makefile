@@ -1,6 +1,7 @@
 # rice-terminal
 #
-# Clang, size first. Fails the `size` target above 1 MiB.
+# Clang, size first. Builds the console router and the GUI; `make size`
+# fails when the two binaries together exceed 1 MiB.
 
 CC          := clang
 SIZE_LIMIT  ?= 1048576
@@ -15,36 +16,53 @@ ifdef OS
   TARGET    := --target=x86_64-w64-mingw32
   EXE       := .exe
   BIN       := build/rice$(EXE)
+  GUI       := build/rice-gui$(EXE)
   LDLIBS    := -lshell32
+  GUILIBS   := -lgdi32
 else
   TARGET    :=
   EXE       :=
   BIN       := build/rice
+  GUI       :=
   LDLIBS    :=
+  GUILIBS   :=
 endif
 
-SRC         := $(wildcard src/*.c)
+HEADERS     := $(wildcard include/rice/*.h)
+CONSOLE_SRC := src/console_win32.c src/main.c src/pty_win32.c src/router_win32.c
+GUI_SRC     := src/console_win32.c src/gui_win32.c src/pty_win32.c \
+               src/router_win32.c src/term.c
 
-.PHONY: all run size clean
+.PHONY: all run gui size clean
 
-all: $(BIN)
+all: $(BIN) $(GUI)
 
-$(BIN): $(SRC)
+$(BIN): $(CONSOLE_SRC) $(HEADERS)
 ifeq ($(OS),Windows_NT)
 	@if not exist build mkdir build
 else
 	@mkdir -p build
 endif
-	$(CC) $(TARGET) $(CPPFLAGS) $(CFLAGS) $(SRC) -o $@ $(LDFLAGS) $(LDLIBS)
+	$(CC) $(TARGET) $(CPPFLAGS) $(CFLAGS) $(CONSOLE_SRC) -o $@ $(LDFLAGS) $(LDLIBS)
+
+$(GUI): $(GUI_SRC) $(HEADERS)
+	@if not exist build mkdir build
+	$(CC) $(TARGET) $(CPPFLAGS) $(CFLAGS) $(GUI_SRC) -o $@ $(LDFLAGS) -mwindows $(GUILIBS)
 
 run: $(BIN)
 	@$(BIN)
 
-size: $(BIN)
+gui: $(GUI)
+	@$(GUI)
+
+size: $(BIN) $(GUI)
 ifeq ($(OS),Windows_NT)
 	@powershell -NoProfile -Command \
-	  "$$s=(Get-Item '$(BIN)').Length; '{0:N0} bytes ({1:N1} KiB) / {2:N0} KiB budget' -f $$s,($$s/1KB),($(SIZE_LIMIT)/1KB); \
-	   if ($$s -gt $(SIZE_LIMIT)) { Write-Error 'binary exceeds size budget'; exit 1 }"
+	  "$$a=(Get-Item '$(BIN)').Length; $$b=(Get-Item '$(GUI)').Length; $$t=$$a+$$b; \
+	   'rice.exe     {0,10:N0} bytes ({1,6:N1} KiB)' -f $$a,($$a/1KB); \
+	   'rice-gui.exe {0,10:N0} bytes ({1,6:N1} KiB)' -f $$b,($$b/1KB); \
+	   'total        {0,10:N0} bytes ({1,6:N1} KiB) / {2:N0} KiB budget' -f $$t,($$t/1KB),($(SIZE_LIMIT)/1KB); \
+	   if ($$t -gt $(SIZE_LIMIT)) { Write-Error 'binaries exceed size budget'; exit 1 }"
 else
 	@sz=$$(stat -c%s $(BIN)); echo "$$sz bytes / $(SIZE_LIMIT) budget"; \
 	 test $$sz -le $(SIZE_LIMIT) || { echo "binary exceeds size budget"; exit 1; }

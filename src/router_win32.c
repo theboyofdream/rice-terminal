@@ -5,6 +5,8 @@
 
 #include "rice/router.h"
 
+#include "rice/pty.h"
+
 #include <windows.h>
 
 #include <ctype.h>
@@ -21,8 +23,9 @@ typedef enum {
 
 typedef struct {
     rice_console *console;
+    const rice_router_io *io;
     char last; /* last byte written, 0 when nothing yet */
-    bool tty;  /* interactive session: children may take the console */
+    bool tty;  /* interactive session: children may take the terminal */
 } sink;
 
 /* ------------------------------------------------------------------ */
@@ -103,6 +106,8 @@ static void sink_raw(sink *out, const char *data, size_t len)
         return;
     if (out->console)
         rice_console_write(out->console, data, len);
+    else if (out->io && out->io->write)
+        out->io->write(out->io->user, data, len);
     else {
         fwrite(data, 1, len, stdout);
         fflush(stdout);
@@ -429,6 +434,7 @@ static int run_program(sink *out, const wchar_t *command_line, UINT codepage)
     STARTUPINFOW startup;
     PROCESS_INFORMATION process;
     HANDLE read_end = NULL, write_end = NULL, null_in = NULL;
+    HANDLE job = NULL;
     bool null_in_owned = false;
     char buf[8192];
     DWORD code = 0;
@@ -473,6 +479,17 @@ static int run_program(sink *out, const wchar_t *command_line, UINT codepage)
         return -1;
     }
 
+    /* A job groups the shell with anything it spawns, so the host can stop
+     * a pipeline (or a slow program) as a whole. Closing the job at the end
+     * does not kill survivors, so `start` still detaches cleanly. */
+    job = CreateJobObjectW(NULL, NULL);
+    if (job && !AssignProcessToJobObject(job, process.hProcess)) {
+        CloseHandle(job);
+        job = NULL;
+    }
+    if (out->io && out->io->child)
+        out->io->child(out->io->user, job);
+
     for (;;) {
         DWORD got = 0;
 
@@ -483,6 +500,10 @@ static int run_program(sink *out, const wchar_t *command_line, UINT codepage)
 
     WaitForSingleObject(process.hProcess, INFINITE);
     GetExitCodeProcess(process.hProcess, &code);
+    if (out->io && out->io->child)
+        out->io->child(out->io->user, NULL);
+    if (job)
+        CloseHandle(job);
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
     CloseHandle(read_end);
@@ -599,6 +620,74 @@ static int run_attached(sink *out, const wchar_t *command_line)
     return (int)code;
 }
 
+/* PTY output is already UTF-8; hand it straight to the host. */
+static void pty_output(void *user, const char *data, size_t len)
+{
+    const rice_router_io *io = user;
+
+    if (len && io->write)
+        io->write(io->user, data, len);
+}
+
+/* Runs an interactive command under ConPTY for a host that has no console
+ * of its own (the GUI). Keyboard bytes come from io->read. */
+static int run_pty(sink *out, const wchar_t *command_line)
+{
+    const rice_router_io *io = out->io;
+    rice_pty_options options;
+    rice_pty *pty;
+    int cols = 80, rows = 24;
+    int code = 0;
+    char buf[4096];
+
+    if (!io || !io->write || !io->read)
+        return -1;
+
+    if (io->size && (!io->size(io->user, &cols, &rows) || cols < 1 || rows < 1)) {
+        cols = 80;
+        rows = 24;
+    }
+
+    memset(&options, 0, sizeof(options));
+    options.command_line = command_line;
+    options.cols = cols;
+    options.rows = rows;
+    options.on_output = pty_output;
+    options.user = (void *)io;
+
+    if (io->tty)
+        io->tty(io->user, true);
+    pty = rice_pty_spawn(&options);
+    if (!pty) {
+        if (io->tty)
+            io->tty(io->user, false);
+        sink_printf(out, "rice: cannot start command\r\n");
+        return -1;
+    }
+    if (io->attach)
+        io->attach(io->user, pty);
+
+    for (;;) {
+        int got = io->read(io->user, buf, sizeof(buf), 30);
+
+        if (got < 0)
+            break;
+        if (got > 0)
+            rice_pty_write(pty, buf, (size_t)got);
+        if (rice_pty_wait(pty, &code, 0))
+            break;
+    }
+
+    if (io->attach)
+        io->attach(io->user, NULL);
+    rice_pty_wait(pty, &code, 2000);
+    rice_pty_free(pty);
+    if (io->tty)
+        io->tty(io->user, false);
+    out->last = '\n';
+    return code;
+}
+
 static int execute(sink *out, const char *line, shell_kind kind, bool force_tty)
 {
     wchar_t *command_line = build_command_line(line, kind);
@@ -617,8 +706,13 @@ static int execute(sink *out, const char *line, shell_kind kind, bool force_tty)
     if (codepage == 0)
         codepage = GetOEMCP();
 
-    if (out->tty && out->console && (force_tty || is_interactive_program(line))) {
-        code = run_attached(out, command_line);
+    if (out->tty && (force_tty || is_interactive_program(line))) {
+        if (out->console)
+            code = run_attached(out, command_line);
+        else if (out->io)
+            code = run_pty(out, command_line);
+        else
+            code = run_program(out, command_line, codepage);
         if (code == (int)0xC000013A) /* Ctrl+C killed the child */
             code = 130;
     } else {
@@ -766,16 +860,35 @@ static int read_line(rice_console *console, char *buf, size_t cap)
     }
 }
 
-static void print_prompt(sink *out)
+bool rice_router_prompt_text(char *buf, size_t cap)
 {
     wchar_t wide[1024];
     char utf8[4096];
+    size_t used;
 
+    if (!buf || cap == 0)
+        return false;
     if (!GetCurrentDirectoryW((DWORD)RICE_ARRAY_LEN(wide), wide))
         wcscpy(wide, L"?");
     if (!utf8_from_wide_buf(wide, utf8, sizeof(utf8)))
         strcpy(utf8, "?");
-    sink_printf(out, "\x1b[36m%s\x1b[0m> ", utf8);
+    used = strlen(utf8);
+    if (used + 3 > cap)
+        return false;
+    memcpy(buf, utf8, used);
+    buf[used++] = '>';
+    buf[used++] = ' ';
+    buf[used] = 0;
+    return true;
+}
+
+static void print_prompt(sink *out)
+{
+    char text[4096];
+
+    if (!rice_router_prompt_text(text, sizeof(text)))
+        strcpy(text, "> ");
+    sink_printf(out, "\x1b[36m%s\x1b[0m", text);
 }
 
 /* ------------------------------------------------------------------ */
@@ -849,7 +962,7 @@ static BOOL WINAPI router_ctrl_handler(DWORD type)
 
 int rice_router_exec(rice_console *console, const char *line)
 {
-    sink out = { console, 0, false };
+    sink out = { console, NULL, 0, false };
     int code = dispatch(&out, line);
 
     if (code == RICE_ROUTER_EXIT)
@@ -857,9 +970,20 @@ int rice_router_exec(rice_console *console, const char *line)
     return code;
 }
 
+int rice_router_exec_io(const char *line, const rice_router_io *io,
+                        bool allow_tty)
+{
+    sink out = { NULL, io, 0, allow_tty };
+    int code = dispatch(&out, line);
+
+    if (code == RICE_ROUTER_EXIT)
+        return RICE_ROUTER_EXIT;
+    return code < 0 ? 1 : code;
+}
+
 int rice_router_run(rice_console *console)
 {
-    sink out = { console, 0, true };
+    sink out = { console, NULL, 0, true };
     char line[4096];
 
     SetConsoleCtrlHandler(router_ctrl_handler, TRUE);

@@ -161,14 +161,23 @@ rice_pty *rice_pty_spawn(const rice_pty_options *options)
     ZeroMemory(&startup, sizeof(startup));
     startup.StartupInfo.cb = sizeof(startup);
 
-    shell = options->shell ? widen(options->shell) : default_shell();
-    if (!shell)
-        return NULL;
+    if (options->command_line) {
+        size_t len = wcslen(options->command_line) + 1;
 
-    line = build_command_line(shell, options->command);
-    free(shell);
-    if (!line)
-        return NULL;
+        line = malloc(len * sizeof(*line));
+        if (!line)
+            return NULL;
+        wcscpy(line, options->command_line);
+    } else {
+        shell = options->shell ? widen(options->shell) : default_shell();
+        if (!shell)
+            return NULL;
+
+        line = build_command_line(shell, options->command);
+        free(shell);
+        if (!line)
+            return NULL;
+    }
 
     if (!CreatePipe(&in_read, &in_write, &inherit, 0))
         goto fail;

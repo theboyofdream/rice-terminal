@@ -10,9 +10,9 @@
 #include <stdint.h>
 
 #define RICE_VERSION_MAJOR 0
-#define RICE_VERSION_MINOR 4
+#define RICE_VERSION_MINOR 5
 #define RICE_VERSION_PATCH 0
-#define RICE_VERSION_STRING "0.4.0"
+#define RICE_VERSION_STRING "0.5.0"
 
 #define RICE_ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 #define RICE_MIN(a, b) ((a) < (b) ? (a) : (b))

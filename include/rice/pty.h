@@ -8,6 +8,8 @@
 
 #include "rice/rice.h"
 
+#include <wchar.h>
+
 typedef struct rice_pty rice_pty;
 
 /* Called from the reader thread. len == 0 signals end of stream. */
@@ -16,6 +18,12 @@ typedef void (*rice_pty_output_fn)(void *user, const char *data, size_t len);
 typedef struct {
     const char *shell;   /* NULL = platform default */
     const char *command; /* NULL = interactive shell */
+
+    /* Full command line (UTF-16) to run instead of shell/command. The
+     * router uses this to put an already-quoted cmd or pwsh command line
+     * under a pseudo terminal. */
+    const wchar_t *command_line;
+
     int cols, rows;
     rice_pty_output_fn on_output;
     void *user;

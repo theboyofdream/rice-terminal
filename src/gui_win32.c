@@ -39,6 +39,14 @@
 #define RGB_BG RGB(12, 12, 12)
 #define RGB_FG RGB(204, 204, 204)
 #define RGB_CURSOR RGB(204, 204, 204)
+#define RGB_SEL_BG RGB(38, 79, 120)
+#define RGB_SEL_FG RGB(255, 255, 255)
+
+/* Text zoom, browser style: percentages of the 11 pt default. */
+#define GUI_ZOOM_DEFAULT 100
+#define GUI_ZOOM_STEP 10
+#define GUI_ZOOM_MIN 50
+#define GUI_ZOOM_MAX 400
 
 typedef struct {
     HWND hwnd;
@@ -52,9 +60,11 @@ typedef struct {
     int mem_w, mem_h;
     HBRUSH bg_brush;
     HBRUSH cursor_brush;
+    HBRUSH sel_brush;
 
     int cell_w, cell_h;
     int dpi;
+    int zoom;
     int cols, rows;
     volatile LONG shared_cols;
     volatile LONG shared_rows;
@@ -65,6 +75,11 @@ typedef struct {
     bool closing;
     bool running;
     bool ctrl_down;
+    bool shift_down;
+    /* A shortcut consumed this keydown; ignore the WM_CHARs it produces so
+     * Ctrl+= / Ctrl+- / Ctrl+0 never insert text into the prompt. Cleared by
+     * the next WM_KEYDOWN, not by the first character. */
+    bool swallow_char;
     volatile LONG raw_input;
 
     CRITICAL_SECTION out_lock;
@@ -93,6 +108,12 @@ typedef struct {
     char prompt[GUI_LINE_MAX * 2];
     int prompt_x, prompt_y;
     bool prompt_active;
+
+    /* mouse selection, in cell coordinates (inclusive) */
+    bool sel_active;
+    bool selecting;
+    int sel_ax, sel_ay;
+    int sel_bx, sel_by;
 
     wchar_t history[GUI_HISTORY_MAX][GUI_LINE_MAX];
     int history_count;
@@ -308,6 +329,7 @@ static wchar_t *clipboard_text(gui_app *app)
 /* ---------------------------------------------------------------- */
 
 static void gui_show_prompt(gui_app *app);
+static void selection_clear(gui_app *app);
 
 static void gui_update_title(gui_app *app)
 {
@@ -654,6 +676,7 @@ static void gui_submit(gui_app *app)
     history_add(app);
     app->prompt_active = false;
     app->running = true;
+    selection_clear(app);
     InterlockedExchange(&app->raw_input, 0);
     input_clear(app);
     feed_text(app, "\r\n");
@@ -692,6 +715,11 @@ static bool key_down(int key)
 static bool ctrl_pressed(const gui_app *app)
 {
     return app->ctrl_down || key_down(VK_CONTROL);
+}
+
+static bool shift_pressed(const gui_app *app)
+{
+    return app->shift_down || key_down(VK_SHIFT);
 }
 
 /* Stops the batch command that is currently running, together with anything
@@ -886,6 +914,13 @@ static void line_key(gui_app *app, WPARAM key)
 
 static void gui_char(gui_app *app, wchar_t ch)
 {
+    /* A shortcut key can produce more than one WM_CHAR (translate runs for
+     * both keydown and keyup of a posted key), so stay quiet until the next
+     * WM_KEYDOWN clears the flag. */
+    if (app->swallow_char)
+        return;
+    if (ch >= 0x20 && app->sel_active)
+        selection_clear(app);
     if (app->raw_input) {
         char utf8[16];
         int bytes;
@@ -1006,6 +1041,7 @@ static void create_fonts(gui_app *app)
     TEXTMETRICW metrics;
     SIZE size;
     int height;
+    int points;
 
     release_fonts(app);
     if (font_exists(L"Cascadia Mono"))
@@ -1013,7 +1049,14 @@ static void create_fonts(gui_app *app)
     else if (!font_exists(L"Consolas"))
         face = L"Courier New";
 
-    height = -MulDiv(11, app->dpi, 72);
+    /* Zoom scales the point size, not the pixel height, so the default
+     * stays exactly the old font and DPI changes compose with it. */
+    points = MulDiv(11 * app->zoom, 1, 100);
+    if (points < 3)
+        points = 3;
+    height = -MulDiv(points, app->dpi, 72);
+    if (height > -3)
+        height = -3;
     app->font = CreateFontW(height, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                             DEFAULT_CHARSET, OUT_TT_PRECIS,
                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
@@ -1128,6 +1171,195 @@ static int append_codepoint(wchar_t *dst, uint32_t cp)
     return 2;
 }
 
+/* ---------------------------------------------------------------- */
+/* selection and clipboard                                          */
+/* ---------------------------------------------------------------- */
+
+static void selection_clear(gui_app *app)
+{
+    if (!app->sel_active && !app->selecting)
+        return;
+    app->sel_active = false;
+    app->selecting = false;
+    InvalidateRect(app->hwnd, NULL, FALSE);
+}
+
+/* Ordered so that (x0,y0) is the start of the selection. */
+static void selection_bounds(const gui_app *app, int *x0, int *y0, int *x1,
+                             int *y1)
+{
+    bool forwards = app->sel_ay < app->sel_by ||
+                    (app->sel_ay == app->sel_by && app->sel_ax <= app->sel_bx);
+
+    *x0 = forwards ? app->sel_ax : app->sel_bx;
+    *y0 = forwards ? app->sel_ay : app->sel_by;
+    *x1 = forwards ? app->sel_bx : app->sel_ax;
+    *y1 = forwards ? app->sel_by : app->sel_ay;
+}
+
+static bool cell_at_point(gui_app *app, int px, int py, int *x, int *y)
+{
+    int cx, cy;
+
+    if (!app->term || app->cell_w <= 0 || app->cell_h <= 0)
+        return false;
+    cx = (px - GUI_PAD) / app->cell_w;
+    cy = (py - GUI_PAD) / app->cell_h;
+    if (cx < 0)
+        cx = 0;
+    if (cy < 0)
+        cy = 0;
+    if (cx >= app->cols)
+        cx = app->cols - 1;
+    if (cy >= app->rows)
+        cy = app->rows - 1;
+    *x = cx;
+    *y = cy;
+    return true;
+}
+
+static size_t utf8_encode(uint32_t cp, char *out)
+{
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+static bool text_add(char **buf, size_t *len, size_t *cap, const char *text,
+                     size_t count)
+{
+    if (*len + count + 1 > *cap) {
+        size_t size = *cap ? *cap : 256;
+        char *grown;
+
+        while (size < *len + count + 1)
+            size *= 2;
+        grown = realloc(*buf, size);
+        if (!grown)
+            return false;
+        *buf = grown;
+        *cap = size;
+    }
+    memcpy(*buf + *len, text, count);
+    *len += count;
+    (*buf)[*len] = 0;
+    return true;
+}
+
+/* The selected cells as UTF-8: one line per row, CRLF between them, trailing
+ * blanks trimmed. Wide characters appear once; continuation cells are empty. */
+static char *selection_text(gui_app *app, size_t *out_len)
+{
+    char *out = NULL;
+    size_t len = 0, cap = 0;
+    size_t row_cap = (size_t)app->cols * 4 + 4;
+    char *row = malloc(row_cap);
+    int x0, y0, x1, y1, y;
+
+    if (!row)
+        return NULL;
+
+    selection_bounds(app, &x0, &y0, &x1, &y1);
+    for (y = y0; y <= y1; y++) {
+        size_t used = 0;
+        int x = y == y0 ? x0 : 0;
+        int last = y == y1 ? x1 : app->cols - 1;
+
+        for (; x <= last; x++) {
+            const rice_term_cell *cell = rice_term_cell_at(app->term, x, y);
+
+            if (!cell || cell->width == 0)
+                continue;
+            if (cell->codepoint == 0) {
+                row[used++] = ' ';
+            } else {
+                used += utf8_encode(cell->codepoint, row + used);
+            }
+        }
+        while (used > 0 && row[used - 1] == ' ')
+            used--;
+        if (!text_add(&out, &len, &cap, row, used) ||
+            (y < y1 && !text_add(&out, &len, &cap, "\r\n", 2))) {
+            free(row);
+            free(out);
+            return NULL;
+        }
+    }
+    free(row);
+
+    if (!out) {
+        out = malloc(1);
+        if (out)
+            out[0] = 0;
+    }
+    *out_len = len;
+    return out;
+}
+
+static void clipboard_put(gui_app *app, const char *utf8, size_t len)
+{
+    int wide_len = MultiByteToWideChar(CP_UTF8, 0, utf8, (int)len, NULL, 0);
+    HGLOBAL handle;
+    wchar_t *dst;
+
+    if (wide_len <= 0)
+        return;
+    handle = GlobalAlloc(GMEM_MOVEABLE,
+                         ((size_t)wide_len + 1) * sizeof(wchar_t));
+    if (!handle)
+        return;
+    dst = GlobalLock(handle);
+    if (!dst) {
+        GlobalFree(handle);
+        return;
+    }
+    MultiByteToWideChar(CP_UTF8, 0, utf8, (int)len, dst, wide_len);
+    dst[wide_len] = 0;
+    GlobalUnlock(handle);
+
+    if (!OpenClipboard(app->hwnd)) {
+        GlobalFree(handle);
+        return;
+    }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_UNICODETEXT, handle))
+        GlobalFree(handle);
+    CloseClipboard();
+}
+
+static bool selection_copy(gui_app *app)
+{
+    size_t len = 0;
+    char *text;
+
+    if (!app->sel_active)
+        return false;
+    text = selection_text(app, &len);
+    if (!text)
+        return false;
+    if (len > 0)
+        clipboard_put(app, text, len);
+    free(text);
+    return true;
+}
+
 static void paint(gui_app *app, HDC target)
 {
     RECT client;
@@ -1228,6 +1460,47 @@ static void paint(gui_app *app, HDC target)
             free(text);
         }
 
+        /* Highlight after the text so colours of individual cells do not
+         * matter: a flat selection colour and white glyphs read the same
+         * everywhere. */
+        if (app->sel_active && app->sel_brush) {
+            int x0, y0, x1, y1, row;
+
+            selection_bounds(app, &x0, &y0, &x1, &y1);
+            SetBkMode(app->mem_dc, TRANSPARENT);
+            SetTextColor(app->mem_dc, RGB_SEL_FG);
+            SelectObject(app->mem_dc, app->font);
+            for (row = y0; row <= y1; row++) {
+                int first = row == y0 ? x0 : 0;
+                int last = row == y1 ? x1 : cols - 1;
+                int x;
+                RECT area;
+
+                area.left = GUI_PAD + first * app->cell_w;
+                area.top = GUI_PAD + row * app->cell_h;
+                area.right = GUI_PAD + (last + 1) * app->cell_w;
+                area.bottom = area.top + app->cell_h;
+                FillRect(app->mem_dc, &area, app->sel_brush);
+
+                for (x = first; x <= last; x++) {
+                    const rice_term_cell *cell =
+                        rice_term_cell_at(app->term, x, row);
+                    wchar_t glyph[4];
+                    RECT box;
+                    int used;
+
+                    if (!cell || cell->width == 0 || cell->codepoint == 0)
+                        continue;
+                    used = append_codepoint(glyph, cell->codepoint);
+                    box = area;
+                    box.left = GUI_PAD + x * app->cell_w;
+                    box.right = box.left + cell->width * app->cell_w;
+                    ExtTextOutW(app->mem_dc, box.left, box.top, ETO_CLIPPED,
+                                &box, glyph, used, NULL);
+                }
+            }
+        }
+
         if (app->focused && app->cursor_on &&
             rice_term_cursor_visible(app->term)) {
             int cx = rice_term_cursor_x(app->term);
@@ -1273,6 +1546,9 @@ static void gui_layout(gui_app *app, bool reprint)
     RECT client;
     int width, height, cols, rows;
 
+    /* Cells move under a selection when the grid is re-shaped. */
+    app->sel_active = false;
+    app->selecting = false;
     GetClientRect(app->hwnd, &client);
     width = client.right - client.left - GUI_PAD * 2;
     height = client.bottom - client.top - GUI_PAD * 2;
@@ -1336,6 +1612,30 @@ static void gui_layout(gui_app *app, bool reprint)
         }
     }
     InvalidateRect(app->hwnd, NULL, FALSE);
+}
+
+/* direction: +1 zooms in, -1 out, 0 resets. The grid is re-shaped around the
+ * new cell size and the prompt is redrawn, like a browser window resize. */
+static void gui_zoom(gui_app *app, int direction)
+{
+    int zoom;
+
+    if (direction == 0) {
+        zoom = GUI_ZOOM_DEFAULT;
+    } else {
+        zoom = app->zoom + direction * GUI_ZOOM_STEP;
+        if (zoom < GUI_ZOOM_MIN)
+            zoom = GUI_ZOOM_MIN;
+        if (zoom > GUI_ZOOM_MAX)
+            zoom = GUI_ZOOM_MAX;
+    }
+    if (zoom == app->zoom)
+        return;
+
+    app->zoom = zoom;
+    release_backbuffer(app);
+    create_fonts(app);
+    gui_layout(app, true);
 }
 
 static void drain_output(gui_app *app)
@@ -1412,6 +1712,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam,
         }
         app->bg_brush = CreateSolidBrush(RGB_BG);
         app->cursor_brush = CreateSolidBrush(RGB_CURSOR);
+        app->sel_brush = CreateSolidBrush(RGB_SEL_BG);
+        app->zoom = GUI_ZOOM_DEFAULT;
         create_fonts(app);
         return 0;
     }
@@ -1427,8 +1729,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam,
             RECT *suggested = (RECT *)lparam;
 
             app->dpi = HIWORD(wparam);
-            create_fonts(app);
             release_backbuffer(app);
+            create_fonts(app);
             if (suggested)
                 SetWindowPos(hwnd, NULL, suggested->left, suggested->top,
                              suggested->right - suggested->left,
@@ -1449,6 +1751,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam,
         if (app) {
             app->focused = true;
             app->ctrl_down = false;
+            app->shift_down = false;
             app->cursor_on = true;
             InvalidateRect(hwnd, NULL, FALSE);
         }
@@ -1457,28 +1760,147 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam,
         if (app) {
             app->focused = false;
             app->ctrl_down = false;
+            app->shift_down = false;
             InvalidateRect(hwnd, NULL, FALSE);
         }
         return 0;
-    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDOWN: {
+        int x, y;
+
         SetFocus(hwnd);
+        if (app && cell_at_point(app, (int)(short)LOWORD(lparam),
+                                 (int)(short)HIWORD(lparam), &x, &y)) {
+            app->sel_ax = x;
+            app->sel_ay = y;
+            app->sel_bx = x;
+            app->sel_by = y;
+            app->sel_active = false;
+            app->selecting = true;
+            SetCapture(hwnd);
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
         return 0;
+    }
+    case WM_MOUSEMOVE:
+        if (app && app->selecting) {
+            int x, y;
+
+            if (cell_at_point(app, (int)(short)LOWORD(lparam),
+                              (int)(short)HIWORD(lparam), &x, &y) &&
+                (x != app->sel_bx || y != app->sel_by)) {
+                app->sel_bx = x;
+                app->sel_by = y;
+                app->sel_active = x != app->sel_ax || y != app->sel_ay;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+        }
+        return 0;
+    case WM_LBUTTONUP:
+        if (app && app->selecting) {
+            int x, y;
+
+            app->selecting = false;
+            ReleaseCapture();
+            if (cell_at_point(app, (int)(short)LOWORD(lparam),
+                              (int)(short)HIWORD(lparam), &x, &y)) {
+                app->sel_bx = x;
+                app->sel_by = y;
+                app->sel_active = x != app->sel_ax || y != app->sel_ay;
+            }
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        /* Another window took the mouse; stop extending the selection. */
+        if (app)
+            app->selecting = false;
+        return 0;
+    case WM_RBUTTONUP:
+        /* Right click copies a selection; without one it pastes, like the
+         * Windows console. */
+        if (app) {
+            if (app->sel_active) {
+                if (selection_copy(app))
+                    selection_clear(app);
+            } else if (app->raw_input || !app->running) {
+                gui_paste(app);
+            }
+        }
+        return 0;
+    case WM_MOUSEWHEEL:
+        if (app && ctrl_pressed(app)) {
+            gui_zoom(app, GET_WHEEL_DELTA_WPARAM(wparam) > 0 ? 1 : -1);
+            return 0;
+        }
+        break;
     case WM_KEYDOWN:
         if (app) {
+            bool ctrl = ctrl_pressed(app);
+            bool shift = shift_pressed(app);
+
             if (wparam == VK_CONTROL)
                 app->ctrl_down = true;
+            if (wparam == VK_SHIFT)
+                app->shift_down = true;
+
+            /* From here on only this key's own messages are pending. */
+            app->swallow_char = false;
+
+            /* Browser-style text zoom: Ctrl+= / Ctrl++ in, Ctrl+- out,
+             * Ctrl+0 reset, and Ctrl+wheel below. */
+            if (ctrl) {
+                if (wparam == VK_OEM_PLUS || wparam == VK_ADD) {
+                    app->swallow_char = true;
+                    gui_zoom(app, 1);
+                    return 0;
+                }
+                if (wparam == VK_OEM_MINUS || wparam == VK_SUBTRACT) {
+                    app->swallow_char = true;
+                    gui_zoom(app, -1);
+                    return 0;
+                }
+                if (wparam == '0' || wparam == VK_NUMPAD0) {
+                    app->swallow_char = true;
+                    gui_zoom(app, 0);
+                    return 0;
+                }
+            }
+
+            /* Copy wins while a selection exists: Ctrl+Shift+C anywhere,
+             * Ctrl+C at the prompt, and the old Ctrl+Insert. */
+            if (app->sel_active &&
+                ((wparam == 'C' && ctrl &&
+                  (shift || (!app->raw_input && !app->running))) ||
+                 (wparam == VK_INSERT && ctrl))) {
+                if (selection_copy(app))
+                    selection_clear(app);
+                return 0;
+            }
+            if (wparam == VK_INSERT && shift) {
+                gui_paste(app);
+                return 0;
+            }
+            if (wparam == VK_ESCAPE && app->sel_active && !app->raw_input) {
+                selection_clear(app);
+                return 0;
+            }
+
             if (app->raw_input)
                 raw_key(app, wparam);
             else if (app->running) {
-                if (wparam == 'C' && ctrl_pressed(app))
+                if (wparam == 'C' && ctrl)
                     gui_interrupt(app);
             } else
                 line_key(app, wparam);
         }
         return 0;
     case WM_KEYUP:
-        if (app && wparam == VK_CONTROL)
-            app->ctrl_down = false;
+        if (app) {
+            if (wparam == VK_CONTROL)
+                app->ctrl_down = false;
+            if (wparam == VK_SHIFT)
+                app->shift_down = false;
+        }
         return 0;
     case WM_CHAR:
         if (app)
@@ -1542,8 +1964,11 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam,
                 DeleteObject(app->bg_brush);
             if (app->cursor_brush)
                 DeleteObject(app->cursor_brush);
+            if (app->sel_brush)
+                DeleteObject(app->sel_brush);
             app->bg_brush = NULL;
             app->cursor_brush = NULL;
+            app->sel_brush = NULL;
         }
         PostQuitMessage(0);
         return 0;

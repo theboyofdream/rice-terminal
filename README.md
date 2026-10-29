@@ -30,7 +30,7 @@ D:\rice-terminal>
 ## Goals
 
 - **Size** — both binaries together under 1 MiB, checked by `make size`
-  (~86 KiB today).
+  (~120 KiB today).
 - **Speed** — direct pipes, no per-command terminal teardown, no copies.
 - **Memory** — fixed buffers; nothing allocated per key or per line.
 - **Customization** — themes, shell paths and rules (next).
@@ -80,6 +80,12 @@ prompts, colours, cursor addressing and alt screen work; resizing the window
 resizes the child, and Ctrl+C goes to the program. Ctrl+C also interrupts a
 running piped command by terminating its process tree.
 
+Select text by dragging with the mouse. Ctrl+Shift+C copies it (Ctrl+C also
+works at the prompt), right-click copies a selection or pastes when there is
+none, and Esc clears it. Text zoom works like a browser: Ctrl+= or Ctrl++ to
+zoom in, Ctrl+- to zoom out, Ctrl+0 to reset, and Ctrl+wheel for the same
+without the keyboard.
+
 Router commands:
 
 | input            | where it runs | why                                  |
@@ -91,6 +97,9 @@ Router commands:
 | `dir \| findstr x`            | cmd  | pipeline target is not a cmdlet      |
 | `ls`, `cat`, `pwd`            | pwsh | PowerShell aliases for Unix habits   |
 | anything else                 | cmd  | safe default                         |
+
+`set NAME=VALUE` is applied by rice itself so the variable lasts longer than
+the command; everything else follows the table.
 
 Force a shell when the guess is wrong:
 
@@ -105,12 +114,41 @@ Builtins handled by rice itself:
 
 - `cd`, `chdir`, `sl`, `Set-Location` — the working directory persists across
   both shells and is shown in the prompt.
+- `set NAME=VALUE`, `set "NAME=VALUE"`, `set NAME=` — change or remove an
+  environment variable for the rest of the session.
 - `cls`, `clear` — clear the screen.
 - `exit`, `quit` — leave rice (in the window, close it).
 
-Each routed command is a fresh process, so shell variables, functions and
-aliases do **not** survive between commands. The working directory does,
-because rice tracks it and passes it to every child.
+## Persistent PowerShell session
+
+The first PowerShell command starts one `pwsh` process that stays alive for
+the rest of the session, so later commands skip its startup cost. rice talks
+to it over a named pipe while stdout is streamed as usual. Environment
+variables flow in both directions:
+
+```
+D:\rice-terminal> set BUILD=release
+D:\rice-terminal> echo %BUILD%
+release
+D:\rice-terminal> Write-Output $env:BUILD
+release
+D:\rice-terminal> $env:MODE = 'fast'
+D:\rice-terminal> set MODE
+MODE=fast
+```
+
+`set` without `=`, `set /a`, `set /p` and anything with a pipe or redirection
+still goes to `cmd.exe` itself, so its options and query behaviour are
+unchanged. `%NAME%` expands inside the value (including `%CD%`), and
+`set NAME=` removes the variable. A PowerShell `Set-Location` updates rice's
+working directory too.
+
+Shell variables, functions and aliases are still per-command: each line runs
+in a fresh script block. If the session is killed — Ctrl+C in the window, a
+crash, or a command that calls `exit` — the next PowerShell command starts a
+new one. Environment changes are already in rice and survive; session-only
+state does not. The first PowerShell command pays the startup once; after
+that, short commands return immediately.
 
 ## Interactive programs
 
@@ -160,14 +198,19 @@ renderer decides how to draw them.
 - `cmd.exe` writes redirected output in the active output codepage (437 by
   default); rice converts it to UTF-8. If something ran `chcp`, the live
   codepage is used, and rice restores it after every child so one command
-  cannot corrupt the next one's text. The window has no console, so cmd
-  output there uses the OEM codepage; use `pwsh:` for Unicode when you need
-  it.
-- PowerShell is told to emit UTF-8 (`[Console]::OutputEncoding`, restored by
-  rice afterwards) and the script is passed as a quoted `-Command`
-  argument, so quotes, backslashes and Unicode survive. `-EncodedCommand`
-  is deliberately avoided: with redirected output it turns every error into
-  CLIXML garbage.
+  cannot corrupt the next one's text. The window has no console to ask, so it
+  sniffs instead: the first non-ASCII bytes of a child's output decide between
+  UTF-8 (node, git, Go, Rust) and the OEM codepage (cmd builtins), and a
+  sequence split across reads is carried over rather than mangled.
+- PowerShell is told to emit UTF-8 (`[Console]::OutputEncoding`) and, for
+  one-shot commands, the script is passed as a quoted `-Command` argument so
+  quotes, backslashes and Unicode survive. `-EncodedCommand` is deliberately
+  avoided: with redirected output it turns every error into CLIXML garbage.
+- The persistent session gets commands base64-encoded over a named pipe and
+  reports its exit code, working directory and environment diff in a
+  RS-delimited marker that rice strips from the output. UTF-8 and ANSI colour
+  pass through unchanged. Its stdin is `NUL`, so a command that insists on
+  reading stdin (`Read-Host`, a bare REPL) fails instead of hanging.
 - Console input is pinned to UTF-8 while rice runs and restored on exit.
 - Under ConPTY (Windows Terminal, VS Code, this sandbox) the standard
   handles are pty pipes rather than console handles. rice reopens
@@ -175,7 +218,9 @@ renderer decides how to draw them.
   interactive children behave like in a native console; `-x`/`-c` never do
   this, so redirection still works.
 - The window is DPI aware: it scales its initial size and font with the
-  monitor, and re-creates fonts on `WM_DPICHANGED`.
+  monitor, and re-creates fonts on `WM_DPICHANGED`. Zoom multiplies the point
+  size on top of that, so it survives a monitor change; the grid is re-shaped
+  around the new cell size and the child is told about the resize.
 
 ## Unsupported commands
 
@@ -190,17 +235,15 @@ honest result. Use `Get-ChildItem -Force`, `Get-Process` and
 
 | build           | size    |
 |-----------------|---------|
-| `rice.exe`      | ~34 KiB |
-| `rice-gui.exe`  | ~52 KiB |
-| both (`-Os -flto -s`) | ~86 KiB |
+| `rice.exe`      | ~49 KiB |
+| `rice-gui.exe`  | ~70 KiB |
+| both (`-Os -flto -s`) | ~120 KiB |
 
 ## Roadmap
 
-1. Persistent PowerShell session to cut the ~700 ms startup per command.
-2. Environment variable tracking between commands (`set`, `$env:`).
-3. Config file: shell paths, routing rules, theme.
-4. Scrollback, selection and copy in the window.
-5. POSIX backend behind the same `pty`/`console` interfaces.
+1. Config file: shell paths, routing rules, theme, zoom level.
+2. Scrollback in the window, so selection and copy reach past the screen.
+3. POSIX backend behind the same `pty`/`console` interfaces.
 
 ## License
 

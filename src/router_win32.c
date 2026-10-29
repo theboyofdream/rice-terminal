@@ -149,6 +149,36 @@ static void sink_printf(sink *out, const char *fmt, ...)
     }
 }
 
+/* Output from piped children in the window: cmd builtins speak the OEM
+ * codepage, while programs aimed at pipes (node, Go, Rust, git) write UTF-8.
+ * There is no console to ask, so the first non-ASCII character decides for
+ * the whole command: valid UTF-8 means UTF-8, anything else means OEM. */
+typedef struct {
+    UINT oem;
+    UINT mode; /* 0 until the first non-ASCII byte, then CP_UTF8 or oem */
+    char carry[4];
+    size_t carried;
+} child_decoder;
+
+static bool utf8_valid(const char *data, size_t len)
+{
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data, (int)len,
+                               NULL, 0) > 0;
+}
+
+/* Bytes a UTF-8 sequence that starts with `byte` should have; 0 when the
+ * byte cannot start one. Validity is checked once the sequence is whole. */
+static size_t utf8_need(unsigned char byte)
+{
+    if (byte >= 0xF0)
+        return 4;
+    if (byte >= 0xE0)
+        return 3;
+    if (byte >= 0xC2)
+        return 2;
+    return 0;
+}
+
 /* Child output arrives in UTF-8 (pwsh) or the console codepage (cmd). */
 static void sink_write_cp(sink *out, const char *data, size_t len, UINT codepage)
 {
@@ -173,6 +203,79 @@ static void sink_write_cp(sink *out, const char *data, size_t len, UINT codepage
         data += chunk;
         len -= (size_t)chunk;
     }
+}
+
+static void decoder_write(sink *out, child_decoder *decoder, const char *data,
+                          size_t len)
+{
+    size_t i = 0;
+
+    while (i < len) {
+        size_t have = decoder->carried;
+        size_t need;
+        char seq[4];
+
+        if (decoder->mode != 0) {
+            sink_write_cp(out, data + i, len - i, decoder->mode);
+            return;
+        }
+
+        if (have > 0) {
+            /* Finish the sequence started in an earlier read. The lead byte
+             * is in the carry buffer, not in this chunk. */
+            need = utf8_need((unsigned char)decoder->carry[0]);
+            if (need == 0) {
+                decoder->mode = decoder->oem;
+                continue;
+            }
+        } else {
+            unsigned char byte = (unsigned char)data[i];
+
+            if (byte < 0x80) {
+                size_t run = i + 1;
+
+                while (run < len && (unsigned char)data[run] < 0x80)
+                    run++;
+                sink_raw(out, data + i, run - i);
+                i = run;
+                continue;
+            }
+
+            need = utf8_need(byte);
+            if (need == 0) {
+                decoder->mode = decoder->oem;
+                continue;
+            }
+        }
+
+        if (len - i + have < need) {
+            /* The sequence is split across reads; keep what we have. */
+            memcpy(decoder->carry + have, data + i, len - i);
+            decoder->carried += len - i;
+            return;
+        }
+        memcpy(seq, decoder->carry, have);
+        memcpy(seq + have, data + i, need - have);
+        decoder->carried = 0;
+        decoder->mode = utf8_valid(seq, need) ? CP_UTF8 : decoder->oem;
+        sink_write_cp(out, seq, need, decoder->mode);
+        i += need - have;
+    }
+}
+
+static void decoder_flush(sink *out, child_decoder *decoder)
+{
+    UINT mode;
+
+    if (decoder->carried == 0)
+        return;
+    if (decoder->mode != 0)
+        mode = decoder->mode;
+    else
+        mode = utf8_valid(decoder->carry, decoder->carried) ? CP_UTF8
+                                                            : decoder->oem;
+    sink_write_cp(out, decoder->carry, decoder->carried, mode);
+    decoder->carried = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -439,10 +542,17 @@ static int run_program(sink *out, const wchar_t *command_line, UINT codepage)
     char buf[8192];
     DWORD code = 0;
     BOOL started;
+    child_decoder decoder;
     /* A child may call chcp (or pwsh may retune the console); put the
      * codepages back so later children and rice's own input stay correct. */
     UINT saved_in_cp = GetConsoleCP();
     UINT saved_out_cp = GetConsoleOutputCP();
+
+    /* codepage 0 means the window: no console, so the stream itself has to
+     * say whether it is UTF-8. */
+    decoder.oem = GetOEMCP();
+    decoder.mode = 0;
+    decoder.carried = 0;
 
     if (!CreatePipe(&read_end, &write_end, &inherit, 0))
         return -1;
@@ -465,8 +575,9 @@ static int run_program(sink *out, const wchar_t *command_line, UINT codepage)
     startup.hStdError = write_end;
 
     ZeroMemory(&process, sizeof(process));
-    started = CreateProcessW(NULL, (wchar_t *)command_line, NULL, NULL, TRUE, 0,
-                             NULL, NULL, &startup, &process);
+    started = CreateProcessW(NULL, (wchar_t *)command_line, NULL, NULL, TRUE,
+                             GetConsoleCP() == 0 ? CREATE_NO_WINDOW : 0, NULL,
+                             NULL, &startup, &process);
     CloseHandle(write_end);
     if (!started) {
         DWORD error = GetLastError();
@@ -495,8 +606,13 @@ static int run_program(sink *out, const wchar_t *command_line, UINT codepage)
 
         if (!ReadFile(read_end, buf, sizeof(buf), &got, NULL) || got == 0)
             break;
-        sink_write_cp(out, buf, got, codepage);
+        if (codepage == 0)
+            decoder_write(out, &decoder, buf, got);
+        else
+            sink_write_cp(out, buf, got, codepage);
     }
+    if (codepage == 0)
+        decoder_flush(out, &decoder);
 
     WaitForSingleObject(process.hProcess, INFINITE);
     GetExitCodeProcess(process.hProcess, &code);
@@ -529,6 +645,10 @@ static const char *const interactive_programs[] = {
     "top", "htop", "btop", "gdb", "lldb",
     "cmd", "pwsh", "powershell", "bash", "sh", "zsh", "wsl",
     "tmux", "screen",
+    /* full-screen tools: they need a real tty, not a pipe */
+    "opencode", "claude", "codex", "aider", "gemini", "crush",
+    "lazygit", "gitui", "tig", "fzf", "yazi", "ranger", "nnn", "mc",
+    "k9s", "lazydocker", "btm",
 };
 
 /* First word of the line, minus quotes, directories and a trailing .exe. */
@@ -688,12 +808,899 @@ static int run_pty(sink *out, const wchar_t *command_line)
     return code;
 }
 
+/* ------------------------------------------------------------------ */
+/* persistent PowerShell session                                      */
+/* ------------------------------------------------------------------ */
+
+/* pwsh/powershell is expensive to start, so rice keeps one alive and talks
+ * to it over a named pipe. One UTF-8 line per message:
+ *
+ *   E <name-b64> <value-b64>   set a variable for the next command
+ *   E <name-b64> -             unset a variable for the next command
+ *   C <cwd-b64>                enter rice's working directory
+ *   R <command-b64>            run a command
+ *
+ * After the command, the session writes one RS-delimited marker to stdout:
+ *
+ *   \x1eRICE <code> <cwd-b64> [+name,value | -name]...\x1e
+ *
+ * Carrying the environment diff and cwd in the marker lets rice apply
+ * `$env:X = ...` and `Set-Location` to itself, so cmd sees them too. */
+
+typedef struct {
+    wchar_t *name;
+    wchar_t *value; /* NULL means unset */
+} env_change;
+
+typedef struct {
+    HANDLE process;
+    HANDLE job;
+    HANDLE input; /* server end: commands go in */
+    HANDLE output;
+    HANDLE event;
+    bool alive;
+} pwsh_session;
+
+static pwsh_session session;
+static int session_failures;
+static env_change *pending;
+static size_t pending_len, pending_cap;
+static char *marker;
+static size_t marker_len, marker_cap;
+static bool marker_open;
+/* 1: the marker's line break is still in the stream, 2: its CR was seen. */
+static int marker_eol;
+
+/* The marker is written with WriteLine, so exactly one CRLF follows it.
+ * Swallow it here instead of leaving a blank line after every command. */
+static size_t skip_marker_eol(const char *data, size_t len)
+{
+    size_t used = 0;
+
+    while (used < len && marker_eol != 0) {
+        char c = data[used];
+
+        if (marker_eol == 1) {
+            if (c == '\r') {
+                marker_eol = 2;
+                used++;
+            } else if (c == '\n') {
+                marker_eol = 0;
+                used++;
+            } else {
+                marker_eol = 0;
+            }
+        } else {
+            if (c == '\n')
+                used++;
+            marker_eol = 0;
+        }
+    }
+    return used;
+}
+
+static void pending_clear(void)
+{
+    size_t i;
+
+    for (i = 0; i < pending_len; i++) {
+        free(pending[i].name);
+        free(pending[i].value);
+    }
+    pending_len = 0;
+}
+
+static void pending_set(const wchar_t *name, const wchar_t *value)
+{
+    size_t i;
+
+    for (i = 0; i < pending_len; i++) {
+        if (_wcsicmp(pending[i].name, name) == 0) {
+            wchar_t *copy = value ? _wcsdup(value) : NULL;
+
+            if (value && !copy)
+                return;
+            free(pending[i].value);
+            pending[i].value = copy;
+            return;
+        }
+    }
+
+    if (pending_len == pending_cap) {
+        size_t cap = pending_cap ? pending_cap * 2 : 8;
+        env_change *bigger = realloc(pending, cap * sizeof(*bigger));
+
+        if (!bigger)
+            return;
+        pending = bigger;
+        pending_cap = cap;
+    }
+
+    pending[pending_len].name = _wcsdup(name);
+    pending[pending_len].value = value ? _wcsdup(value) : NULL;
+    if (!pending[pending_len].name || (value && !pending[pending_len].value)) {
+        free(pending[pending_len].name);
+        free(pending[pending_len].value);
+        return;
+    }
+    pending_len++;
+}
+
+static char *utf8_from_wide(const wchar_t *text)
+{
+    int bytes = WideCharToMultiByte(CP_UTF8, 0, text, -1, NULL, 0, NULL, NULL);
+    char *out;
+
+    if (bytes <= 0)
+        return NULL;
+    out = malloc((size_t)bytes);
+    if (!out)
+        return NULL;
+    if (WideCharToMultiByte(CP_UTF8, 0, text, -1, out, bytes, NULL, NULL) <= 0) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+static const char base64_chars[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static char *base64_encode(const char *data, size_t len)
+{
+    const unsigned char *bytes = (const unsigned char *)data;
+    size_t out_len = (len + 2) / 3 * 4;
+    char *out = malloc(out_len + 1);
+    size_t i, j = 0;
+
+    if (!out)
+        return NULL;
+
+    for (i = 0; i + 2 < len; i += 3) {
+        unsigned int v = ((unsigned int)bytes[i] << 16) |
+                         ((unsigned int)bytes[i + 1] << 8) |
+                         (unsigned int)bytes[i + 2];
+
+        out[j++] = base64_chars[(v >> 18) & 63];
+        out[j++] = base64_chars[(v >> 12) & 63];
+        out[j++] = base64_chars[(v >> 6) & 63];
+        out[j++] = base64_chars[v & 63];
+    }
+
+    if (i < len) {
+        unsigned int v = (unsigned int)bytes[i] << 16;
+        bool two = i + 1 < len;
+
+        if (two)
+            v |= (unsigned int)bytes[i + 1] << 8;
+        out[j++] = base64_chars[(v >> 18) & 63];
+        out[j++] = base64_chars[(v >> 12) & 63];
+        out[j++] = two ? base64_chars[(v >> 6) & 63] : '=';
+        out[j++] = '=';
+    }
+
+    out[j] = 0;
+    return out;
+}
+
+static int base64_value(char c)
+{
+    const char *at;
+
+    if (c == '=')
+        return -2;
+    at = strchr(base64_chars, c);
+    return at ? (int)(at - base64_chars) : -1;
+}
+
+static char *base64_decode(const char *text, size_t len, size_t *out_len)
+{
+    char *out = malloc(len / 4 * 3 + 4);
+    size_t i, j = 0;
+    unsigned int bits = 0;
+    unsigned int acc = 0;
+
+    if (!out)
+        return NULL;
+
+    for (i = 0; i < len; i++) {
+        int value = base64_value(text[i]);
+
+        if (value == -2)
+            break;
+        if (value < 0)
+            continue;
+        acc = (acc << 6) | (unsigned int)value;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out[j++] = (char)((acc >> bits) & 0xFF);
+        }
+    }
+
+    out[j] = 0;
+    if (out_len)
+        *out_len = j;
+    return out;
+}
+
+static bool payload_add(char **buf, size_t *len, size_t *cap,
+                        const char *text, size_t n)
+{
+    if (*len + n + 1 > *cap) {
+        size_t size = *cap ? *cap : 256;
+        char *bigger;
+
+        while (size < *len + n + 1)
+            size *= 2;
+        bigger = realloc(*buf, size);
+        if (!bigger)
+            return false;
+        *buf = bigger;
+        *cap = size;
+    }
+    memcpy(*buf + *len, text, n);
+    *len += n;
+    (*buf)[*len] = 0;
+    return true;
+}
+
+static bool pipe_connect(HANDLE pipe, HANDLE event, HANDLE process, int timeout_ms)
+{
+    OVERLAPPED io;
+    DWORD error;
+    DWORD started;
+
+    ZeroMemory(&io, sizeof(io));
+    io.hEvent = event;
+    if (ConnectNamedPipe(pipe, &io))
+        return true;
+
+    error = GetLastError();
+    if (error == ERROR_PIPE_CONNECTED)
+        return true;
+    if (error != ERROR_IO_PENDING) {
+        CancelIoEx(pipe, &io);
+        return false;
+    }
+
+    /* Wait for the client, but give up as soon as it is clear it will
+     * never come: a broken pwsh usually exits at once. */
+    started = GetTickCount();
+    for (;;) {
+        DWORD done = 0;
+
+        if (WaitForSingleObject(event, 50) == WAIT_OBJECT_0)
+            return GetOverlappedResult(pipe, &io, &done, FALSE) != 0;
+        if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) {
+            CancelIoEx(pipe, &io);
+            return false;
+        }
+        if (GetTickCount() - started >= (DWORD)timeout_ms) {
+            CancelIoEx(pipe, &io);
+            return false;
+        }
+    }
+}
+
+static bool pipe_write(HANDLE pipe, HANDLE event, const char *data, size_t len)
+{
+    OVERLAPPED io;
+    DWORD written = 0;
+
+    ZeroMemory(&io, sizeof(io));
+    io.hEvent = event;
+    if (!WriteFile(pipe, data, (DWORD)len, &written, &io)) {
+        if (GetLastError() != ERROR_IO_PENDING)
+            return false;
+        if (WaitForSingleObject(event, 10000) != WAIT_OBJECT_0 ||
+            !GetOverlappedResult(pipe, &io, &written, FALSE))
+            return false;
+    }
+    return written == len;
+}
+
+/* The bootstrap loop. Everything is one line so it can travel as a quoted
+ * -Command argument. It uses single quotes only, so C has nothing to escape;
+ * the pipe name is spliced in by session_start(). PS 5.1-safe except for the
+ * guarded $PSStyle assignment. */
+static const wchar_t session_prologue[] =
+    L"try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }"
+    L"; try { $OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }"
+    L"; if ($PSVersionTable.PSVersion.Major -ge 6) { try { $PSStyle.OutputRendering = 'Ansi' } catch { } }"
+    L"; $pipe = [System.IO.Pipes.NamedPipeClientStream]::new('.', '";
+static const wchar_t session_epilogue[] =
+    L"', [System.IO.Pipes.PipeDirection]::In)"
+    L"; try { $pipe.Connect(10000) } catch { exit 3 }"
+    L"; $enc = [System.Text.UTF8Encoding]::new($false)"
+    L"; $reader = [System.IO.StreamReader]::new($pipe, $enc)"
+    L"; function B64([string]$s) { return [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($s)) }"
+    L"; function D64([string]$s) { return [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s)) }"
+    L"; $snap = @{}"
+    L"; foreach ($e in [Environment]::GetEnvironmentVariables().GetEnumerator()) { $snap[[string]$e.Key] = [string]$e.Value }"
+    L"; $lastCwd = [string][Environment]::CurrentDirectory"
+    L"; while ($true) {"
+    L"$line = $reader.ReadLine()"
+    L"; if ($null -eq $line) { break }"
+    L"; if ($line.Length -lt 3) { continue }"
+    L"; if ($line.StartsWith('E ')) {"
+    L"$f = $line.Substring(2).Split(' ')"
+    L"; if ($f.Length -ge 2) {"
+    L"$n = D64 $f[0]"
+    L"; if ($f[1] -eq '-') { [Environment]::SetEnvironmentVariable($n, $null, 'Process'); $snap.Remove($n) }"
+    L" else { $v = D64 $f[1]; [Environment]::SetEnvironmentVariable($n, $v, 'Process'); $snap[$n] = $v }"
+    L" }"
+    L"; continue }"
+    L"; if ($line.StartsWith('C ')) {"
+    L"$c = D64 $line.Substring(2)"
+    L"; try { [Environment]::CurrentDirectory = $c; Set-Location -LiteralPath $c } catch { }"
+    L"; continue }"
+    L"; if (-not $line.StartsWith('R ')) { continue }"
+    L"; $cmd = D64 $line.Substring(2)"
+    L"; $global:LASTEXITCODE = 0"
+    L"; $errBefore = $Error.Count"
+    L"; $failed = $false"
+    L"; try { $sb = [scriptblock]::Create($cmd); & $sb | Out-Host }"
+    L" catch { if ($_.Exception -isnot [System.Management.Automation.PipelineStoppedException]) { $_ | Out-Host }; $failed = $true }"
+    L"; if ($global:LASTEXITCODE -ne 0) { $code = [int]$global:LASTEXITCODE }"
+    L" elseif ($failed -or $Error.Count -gt $errBefore) { $code = 1 }"
+    L" else { $code = 0 }"
+    L"; $Error.Clear()"
+    L"; $loc = $null; try { $loc = Get-Location } catch { }"
+    L"; if ($loc -and $loc.Provider -and $loc.Provider.Name -eq 'FileSystem') { $lastCwd = [string]$loc.ProviderPath }"
+    L" else { $lastCwd = [string][Environment]::CurrentDirectory }"
+    L"; $now = @{}"
+    L"; foreach ($e in [Environment]::GetEnvironmentVariables().GetEnumerator()) { $now[[string]$e.Key] = [string]$e.Value }"
+    L"; $parts = [System.Collections.Generic.List[string]]::new()"
+    L"; $parts.Add('RICE'); $parts.Add([string]$code); $parts.Add((B64 $lastCwd))"
+    L"; foreach ($k in $now.Keys) {"
+    L"if (-not $snap.ContainsKey($k)) { $parts.Add('+' + (B64 $k) + ',' + (B64 $now[$k])) }"
+    L" elseif ($snap[$k] -cne $now[$k]) { $parts.Add('+' + (B64 $k) + ',' + (B64 $now[$k])) }"
+    L" }"
+    L"; foreach ($k in $snap.Keys) { if (-not $now.ContainsKey($k)) { $parts.Add('-' + (B64 $k)) } }"
+    L"; $snap = $now"
+    L"; [Console]::Out.WriteLine(([char]0x1e) + ($parts -join ' ') + ([char]0x1e))"
+    L"; [Console]::Out.Flush()"
+    L" }";
+
+static bool session_start(void)
+{
+    SECURITY_ATTRIBUTES inherit = { sizeof(inherit), NULL, TRUE };
+    STARTUPINFOW startup;
+    PROCESS_INFORMATION process;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+    HANDLE pipe = NULL, event = NULL, read_end = NULL, write_end = NULL;
+    HANDLE null_in = NULL, job = NULL;
+    wchar_t pipe_name[96];
+    wchar_t *script = NULL;
+    wchar_t *command_line = NULL;
+    DWORD flags = 0;
+    bool null_owned = false;
+    bool started = false;
+
+    swprintf(pipe_name, RICE_ARRAY_LEN(pipe_name),
+             L"rice-pwsh-%lu-%lu", (unsigned long)GetCurrentProcessId(),
+             (unsigned long)GetTickCount());
+
+    {
+        wchar_t path[128];
+        size_t script_len;
+        const wchar_t *shell = pwsh_shell();
+
+        if (!shell)
+            return false;
+
+        swprintf(path, RICE_ARRAY_LEN(path), L"\\\\.\\pipe\\%ls", pipe_name);
+        pipe = CreateNamedPipeW(path, PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED,
+                                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                                1, 65536, 65536, 0, NULL);
+        if (pipe == INVALID_HANDLE_VALUE) {
+            pipe = NULL;
+            return false;
+        }
+
+        event = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!event)
+            goto done;
+
+        script_len = RICE_ARRAY_LEN(session_prologue) +
+                     wcslen(pipe_name) + RICE_ARRAY_LEN(session_epilogue);
+        script = malloc(script_len * sizeof(*script));
+        if (!script)
+            goto done;
+        swprintf(script, script_len, L"%ls%ls%ls", session_prologue, pipe_name,
+                 session_epilogue);
+
+        {
+            const wchar_t *options = L" -NoLogo -NoProfile -NonInteractive -Command ";
+            size_t cap = wcslen(shell) + wcslen(options) + quoted_length(script) + 8;
+            wchar_t *out;
+
+            command_line = malloc(cap * sizeof(*command_line));
+            if (!command_line)
+                goto done;
+            out = command_line;
+            *out++ = L'"';
+            wcscpy(out, shell);
+            out += wcslen(shell);
+            *out++ = L'"';
+            wcscpy(out, options);
+            out += wcslen(options);
+            append_quoted(out, script);
+        }
+    }
+
+    if (!CreatePipe(&read_end, &write_end, &inherit, 0))
+        goto done;
+    SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0);
+
+    null_in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                          &inherit, OPEN_EXISTING, 0, NULL);
+    if (null_in == INVALID_HANDLE_VALUE)
+        null_in = NULL;
+    else
+        null_owned = true;
+    if (!null_in)
+        null_in = GetStdHandle(STD_INPUT_HANDLE);
+
+    ZeroMemory(&startup, sizeof(startup));
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = null_in;
+    startup.hStdOutput = write_end;
+    startup.hStdError = write_end;
+
+    /* A windowed rice has no console; without this the console-subsystem
+     * PowerShell would pop one up and keep it open. GetConsoleCP() is zero
+     * when there is no console; GetConsoleWindow() is unreliable under
+     * ConPTY, where the console exists but has no visible window. */
+    if (GetConsoleCP() == 0)
+        flags |= CREATE_NO_WINDOW;
+
+    ZeroMemory(&process, sizeof(process));
+    if (!CreateProcessW(NULL, command_line, NULL, NULL, TRUE, flags, NULL, NULL,
+                        &startup, &process))
+        goto done;
+    started = true;
+    CloseHandle(write_end);
+    write_end = NULL;
+
+    job = CreateJobObjectW(NULL, NULL);
+    if (job) {
+        ZeroMemory(&limits, sizeof(limits));
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation,
+                                     &limits, sizeof(limits)) ||
+            !AssignProcessToJobObject(job, process.hProcess)) {
+            CloseHandle(job);
+            job = NULL;
+        }
+    }
+
+    if (!pipe_connect(pipe, event, process.hProcess, 15000))
+        goto done;
+
+    session.process = process.hProcess;
+    session.job = job;
+    session.input = pipe;
+    session.output = read_end;
+    session.event = event;
+    session.alive = true;
+    session_failures = 0;
+    /* The new process inherited rice's environment, pending changes and
+     * all, so there is nothing left to replay. */
+    pending_clear();
+
+    CloseHandle(process.hThread);
+    if (null_owned)
+        CloseHandle(null_in);
+    free(script);
+    free(command_line);
+    return true;
+
+done:
+    if (write_end)
+        CloseHandle(write_end);
+    if (read_end)
+        CloseHandle(read_end);
+    if (pipe)
+        CloseHandle(pipe);
+    if (event)
+        CloseHandle(event);
+    if (job)
+        CloseHandle(job);
+    if (started) {
+        TerminateProcess(process.hProcess, 0);
+        WaitForSingleObject(process.hProcess, 2000);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+    if (null_owned)
+        CloseHandle(null_in);
+    free(script);
+    free(command_line);
+    if (session_failures < 100)
+        session_failures++;
+    return false;
+}
+
+static void session_close(void)
+{
+    if (session.input) {
+        CloseHandle(session.input);
+        session.input = NULL;
+    }
+    if (session.output) {
+        CloseHandle(session.output);
+        session.output = NULL;
+    }
+    if (session.event) {
+        CloseHandle(session.event);
+        session.event = NULL;
+    }
+    if (session.job) {
+        CloseHandle(session.job);
+        session.job = NULL;
+    }
+    if (session.process) {
+        TerminateProcess(session.process, 0);
+        WaitForSingleObject(session.process, 2000);
+        CloseHandle(session.process);
+        session.process = NULL;
+    }
+    session.alive = false;
+    free(marker);
+    marker = NULL;
+    marker_len = marker_cap = 0;
+    marker_open = false;
+    marker_eol = 0;
+}
+
+static bool session_send(const char *line)
+{
+    char *payload = NULL;
+    size_t len = 0, cap = 0;
+    size_t i;
+    wchar_t cwd[1024];
+    char *text;
+    char *encoded;
+
+    for (i = 0; i < pending_len; i++) {
+        char *name = utf8_from_wide(pending[i].name);
+        char *value = pending[i].value ? utf8_from_wide(pending[i].value) : NULL;
+        bool ok;
+
+        if (!name || (pending[i].value && !value)) {
+            free(name);
+            free(value);
+            goto fail;
+        }
+        encoded = base64_encode(name, strlen(name));
+        free(name);
+        if (!encoded)
+            goto fail;
+        ok = payload_add(&payload, &len, &cap, "E ", 2) &&
+             payload_add(&payload, &len, &cap, encoded, strlen(encoded)) &&
+             payload_add(&payload, &len, &cap, " ", 1);
+        free(encoded);
+        if (!ok)
+            goto fail;
+
+        if (value) {
+            encoded = base64_encode(value, strlen(value));
+            free(value);
+            if (!encoded)
+                goto fail;
+            ok = payload_add(&payload, &len, &cap, encoded, strlen(encoded));
+            free(encoded);
+            if (!ok)
+                goto fail;
+        } else if (!payload_add(&payload, &len, &cap, "-", 1)) {
+            goto fail;
+        }
+        if (!payload_add(&payload, &len, &cap, "\n", 1))
+            goto fail;
+    }
+
+    if (!GetCurrentDirectoryW((DWORD)RICE_ARRAY_LEN(cwd), cwd))
+        cwd[0] = 0;
+    text = utf8_from_wide(cwd);
+    if (!text)
+        goto fail;
+    encoded = base64_encode(text, strlen(text));
+    free(text);
+    if (!encoded)
+        goto fail;
+    {
+        bool ok = payload_add(&payload, &len, &cap, "C ", 2) &&
+                  payload_add(&payload, &len, &cap, encoded, strlen(encoded)) &&
+                  payload_add(&payload, &len, &cap, "\n", 1);
+
+        free(encoded);
+        if (!ok)
+            goto fail;
+    }
+
+    encoded = base64_encode(line, strlen(line));
+    if (!encoded)
+        goto fail;
+    {
+        bool ok = payload_add(&payload, &len, &cap, "R ", 2) &&
+                  payload_add(&payload, &len, &cap, encoded, strlen(encoded)) &&
+                  payload_add(&payload, &len, &cap, "\n", 1);
+
+        free(encoded);
+        if (!ok)
+            goto fail;
+    }
+
+    if (!pipe_write(session.input, session.event, payload, len))
+        goto fail;
+
+    free(payload);
+    pending_clear();
+    return true;
+
+fail:
+    free(payload);
+    return false;
+}
+
+static bool marker_append(const char *data, size_t len)
+{
+    if (marker_len + len + 1 > marker_cap) {
+        size_t cap = marker_cap ? marker_cap : 256;
+        char *bigger;
+
+        while (cap < marker_len + len + 1)
+            cap *= 2;
+        bigger = realloc(marker, cap);
+        if (!bigger)
+            return false;
+        marker = bigger;
+        marker_cap = cap;
+    }
+    memcpy(marker + marker_len, data, len);
+    marker_len += len;
+    marker[marker_len] = 0;
+    return true;
+}
+
+static bool session_marker(const char *body, size_t len, int *code)
+{
+    char *copy;
+    char *at;
+    char *end;
+    long number;
+
+    if (len < 7 || memcmp(body, "RICE ", 5) != 0)
+        return false;
+
+    copy = malloc(len + 1);
+    if (!copy)
+        return false;
+    memcpy(copy, body, len);
+    copy[len] = 0;
+
+    at = copy + 5;
+    number = strtol(at, &end, 10);
+    if (end == at) {
+        free(copy);
+        return false;
+    }
+    *code = (int)number;
+    at = end;
+    while (*at == ' ')
+        at++;
+
+    /* Working directory. */
+    end = strchr(at, ' ');
+    if (end)
+        *end = 0;
+    if (*at) {
+        char *decoded = base64_decode(at, strlen(at), NULL);
+
+        if (decoded) {
+            wchar_t *wide = wide_from_utf8(decoded);
+
+            if (wide) {
+                if (wide[0])
+                    SetCurrentDirectoryW(wide);
+                free(wide);
+            }
+            free(decoded);
+        }
+    }
+    if (!end) {
+        free(copy);
+        return true;
+    }
+    at = end + 1;
+
+    while (*at) {
+        char kind = *at++;
+        char *space = strchr(at, ' ');
+        size_t size = space ? (size_t)(space - at) : strlen(at);
+
+        if (kind == '+') {
+            char *comma = memchr(at, ',', size);
+
+            if (comma) {
+                char *name;
+                char *value;
+
+                *comma = 0;
+                name = base64_decode(at, strlen(at), NULL);
+                value = base64_decode(comma + 1, strlen(comma + 1), NULL);
+                if (name && value) {
+                    wchar_t *wide_name = wide_from_utf8(name);
+                    wchar_t *wide_value = wide_from_utf8(value);
+
+                    if (wide_name && wide_value)
+                        SetEnvironmentVariableW(wide_name,
+                                                wide_value[0] ? wide_value : NULL);
+                    free(wide_name);
+                    free(wide_value);
+                }
+                free(name);
+                free(value);
+            }
+        } else if (kind == '-') {
+            char *name = base64_decode(at, size, NULL);
+
+            if (name) {
+                wchar_t *wide = wide_from_utf8(name);
+
+                if (wide)
+                    SetEnvironmentVariableW(wide, NULL);
+                free(wide);
+            }
+            free(name);
+        }
+
+        if (!space)
+            break;
+        at = space + 1;
+    }
+
+    free(copy);
+    return true;
+}
+
+/* Returns true once the marker for this command has been seen; output is
+ * streamed as it arrives in the meantime. */
+static bool session_consume(sink *out, const char *data, size_t len, int *code)
+{
+    size_t pos = 0;
+    bool done = false;
+
+    while (pos < len) {
+        if (marker_eol != 0) {
+            pos += skip_marker_eol(data + pos, len - pos);
+            if (pos >= len)
+                break;
+        }
+
+        if (!marker_open) {
+            const char *rs = memchr(data + pos, 0x1e, len - pos);
+
+            if (!rs) {
+                sink_raw(out, data + pos, len - pos);
+                break;
+            }
+            if (rs > data + pos)
+                sink_raw(out, data + pos, (size_t)(rs - (data + pos)));
+            pos = (size_t)(rs - data) + 1;
+            marker_open = true;
+            marker_len = 0;
+        } else {
+            const char *rs = memchr(data + pos, 0x1e, len - pos);
+            size_t size = rs ? (size_t)(rs - (data + pos)) : len - pos;
+
+            if (!marker_append(data + pos, size)) {
+                /* Out of memory: pass the candidate through untouched. */
+                sink_raw(out, "\x1e", 1);
+                if (marker_len)
+                    sink_raw(out, marker, marker_len);
+                sink_raw(out, data + pos, size);
+                marker_len = 0;
+                marker_open = false;
+                pos += size;
+                if (rs) {
+                    sink_raw(out, "\x1e", 1);
+                    pos++;
+                }
+                continue;
+            }
+
+            if (!rs)
+                break;
+
+            if (session_marker(marker, marker_len, code)) {
+                done = true;
+                marker_eol = 1;
+            } else {
+                sink_raw(out, "\x1e", 1);
+                if (marker_len)
+                    sink_raw(out, marker, marker_len);
+                sink_raw(out, "\x1e", 1);
+            }
+            marker_len = 0;
+            marker_open = false;
+            pos = (size_t)(rs - data) + 1;
+        }
+    }
+
+    return done;
+}
+
+static int session_read(sink *out)
+{
+    char buf[8192];
+    int code = 0;
+    bool done = false;
+
+    while (!done) {
+        DWORD got = 0;
+
+        if (!ReadFile(session.output, buf, sizeof(buf), &got, NULL) || got == 0)
+            break;
+        if (session_consume(out, buf, got, &code))
+            done = true;
+    }
+
+    if (!done) {
+        DWORD status = 0;
+
+        session.alive = false;
+        if (GetExitCodeProcess(session.process, &status) && status != STILL_ACTIVE) {
+            if (status == 0xC000013A) /* Ctrl+C killed the child */
+                return 130;
+            return (int)status;
+        }
+        return 1;
+    }
+
+    if (WaitForSingleObject(session.process, 0) == WAIT_OBJECT_0)
+        session.alive = false; /* e.g. the command ran `exit` */
+    return code;
+}
+
+static bool run_session(sink *out, const char *line, int *code)
+{
+    if (session_failures >= 3)
+        return false;
+    if (!session.alive && !session_start())
+        return false;
+    if (!session_send(line)) {
+        session_close();
+        return false;
+    }
+
+    if (out->io && out->io->child)
+        out->io->child(out->io->user, session.job);
+    *code = session_read(out);
+    if (out->io && out->io->child)
+        out->io->child(out->io->user, NULL);
+    if (!session.alive)
+        session_close();
+    return true;
+}
+
 static int execute(sink *out, const char *line, shell_kind kind, bool force_tty)
 {
-    wchar_t *command_line = build_command_line(line, kind);
+    wchar_t *command_line;
     UINT codepage;
     int code;
 
+    /* PowerShell's startup dominates a short command; use the warm session.
+     * Commands that need a terminal, or a missing PowerShell, keep the
+     * one-shot path so behaviour and errors stay the same. */
+    if (kind == SHELL_PWSH && out->tty && !force_tty &&
+        !is_interactive_program(line) && run_session(out, line, &code))
+        return code;
+
+    command_line = build_command_line(line, kind);
     if (!command_line) {
         sink_printf(out, "rice: %s is not available\r\n",
                     kind == SHELL_PWSH ? "PowerShell" : "cmd");
@@ -701,10 +1708,10 @@ static int execute(sink *out, const char *line, shell_kind kind, bool force_tty)
     }
 
     /* pwsh writes UTF-8; cmd writes in the console's active output codepage,
-     * which may differ from the OEM default if something ran chcp. */
+     * which may differ from the OEM default if something ran chcp. Without a
+     * console (the window) GetConsoleOutputCP() is 0 and run_program sniffs
+     * the stream instead: UTF-8 from node and friends, OEM from cmd itself. */
     codepage = kind == SHELL_PWSH ? CP_UTF8 : GetConsoleOutputCP();
-    if (codepage == 0)
-        codepage = GetOEMCP();
 
     if (out->tty && (force_tty || is_interactive_program(line))) {
         if (out->console)
@@ -745,6 +1752,190 @@ static void strip_quotes(wchar_t *text)
         memmove(text, text + 1, (len - 2) * sizeof(wchar_t));
         text[len - 2] = 0;
     }
+}
+
+static wchar_t *utf8_range_to_wide(const char *text, size_t len)
+{
+    wchar_t *out;
+    int need;
+
+    if (len == 0) {
+        out = malloc(sizeof(*out));
+        if (out)
+            out[0] = 0;
+        return out;
+    }
+
+    need = MultiByteToWideChar(CP_UTF8, 0, text, (int)len, NULL, 0);
+    if (need <= 0)
+        return NULL;
+    out = malloc(((size_t)need + 1) * sizeof(*out));
+    if (!out)
+        return NULL;
+    MultiByteToWideChar(CP_UTF8, 0, text, (int)len, out, need);
+    out[need] = 0;
+    return out;
+}
+
+static bool wide_grow(wchar_t **buf, size_t *cap, size_t need)
+{
+    if (need <= *cap)
+        return true;
+    {
+        size_t size = *cap ? *cap * 2 : 64;
+        wchar_t *bigger;
+
+        while (size < need)
+            size *= 2;
+        bigger = realloc(*buf, size * sizeof(**buf));
+        if (!bigger)
+            return false;
+        *buf = bigger;
+        *cap = size;
+    }
+    return true;
+}
+
+/* cmd expands %NAME% once, before `set` runs. Mirror that so the value rice
+ * stores is the value cmd would have stored. */
+static wchar_t *expand_percent(const wchar_t *text)
+{
+    size_t cap = 64;
+    size_t len = 0;
+    wchar_t *out = malloc(cap * sizeof(*out));
+
+    if (!out)
+        return NULL;
+
+    while (*text) {
+        if (*text == L'%') {
+            const wchar_t *close = wcschr(text + 1, L'%');
+
+            if (close && close > text + 1) {
+                size_t name_len = (size_t)(close - text - 1);
+                wchar_t name[256];
+
+                if (name_len < RICE_ARRAY_LEN(name)) {
+                    DWORD got;
+
+                    memcpy(name, text + 1, name_len * sizeof(*name));
+                    name[name_len] = 0;
+
+                    /* cmd's pseudo-variable, not part of the environment. */
+                    if (_wcsicmp(name, L"CD") == 0) {
+                        wchar_t cwd[1024];
+                        DWORD n = GetCurrentDirectoryW(RICE_ARRAY_LEN(cwd), cwd);
+
+                        if (n > 0) {
+                            if (!wide_grow(&out, &cap, len + n + 1)) {
+                                free(out);
+                                return NULL;
+                            }
+                            memcpy(out + len, cwd, n * sizeof(*cwd));
+                            len += n;
+                            text = close + 1;
+                            continue;
+                        }
+                    }
+
+                    got = GetEnvironmentVariableW(name, NULL, 0);
+                    if (got > 0) {
+                        if (!wide_grow(&out, &cap, len + got)) {
+                            free(out);
+                            return NULL;
+                        }
+                        got = GetEnvironmentVariableW(name, out + len, got);
+                        if (got > 0)
+                            len += got;
+                        text = close + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if (!wide_grow(&out, &cap, len + 2)) {
+            free(out);
+            return NULL;
+        }
+        out[len++] = *text++;
+    }
+
+    out[len] = 0;
+    return out;
+}
+
+/* `set "NAME=VALUE"` changes cmd's environment for this window, so rice
+ * keeps it: later cmd children inherit it and the PowerShell session is told
+ * before its next command. Anything with a pipe, redirection or /option is a
+ * job for cmd itself. */
+static bool has_unquoted_meta(const char *text)
+{
+    bool quoted = false;
+
+    for (; *text; text++) {
+        if (*text == '"')
+            quoted = !quoted;
+        else if (!quoted && (*text == '&' || *text == '|' ||
+                             *text == '<' || *text == '>'))
+            return true;
+    }
+    return false;
+}
+
+static bool handle_set(sink *out, const char *argument, int *code)
+{
+    const char *text = skip_space(argument);
+    const char *open = text;
+    const char *close = NULL;
+    const char *equals;
+    wchar_t *name;
+    wchar_t *value;
+
+    (void)out;
+
+    if (!*text || *text == '/' || has_unquoted_meta(text))
+        return false;
+
+    if (*text == '"') {
+        close = strchr(text + 1, '"');
+        if (!close || *skip_space(close + 1) != 0)
+            return false;
+        open = text + 1;
+    }
+
+    equals = memchr(open, '=', close ? (size_t)(close - open) : strlen(open));
+    if (!equals || equals == open)
+        return false;
+
+    name = utf8_range_to_wide(open, (size_t)(equals - open));
+    {
+        wchar_t *raw = utf8_range_to_wide(
+            equals + 1, close ? (size_t)(close - equals - 1) : strlen(equals + 1));
+
+        if (!name || !raw) {
+            free(name);
+            free(raw);
+            return false;
+        }
+        value = expand_percent(raw);
+        free(raw);
+    }
+    if (!value) {
+        free(name);
+        return false;
+    }
+
+    if (!SetEnvironmentVariableW(name, value[0] ? value : NULL)) {
+        free(name);
+        free(value);
+        return false;
+    }
+    pending_set(name, value[0] ? value : NULL);
+    free(name);
+    free(value);
+    *code = 0;
+    return true;
 }
 
 static int change_dir(sink *out, const char *argument)
@@ -901,6 +2092,7 @@ static int dispatch(sink *out, const char *line)
     size_t word = token_length(text);
     shell_kind kind;
     bool force_tty = false;
+    bool explicit_shell = false;
 
     if (!*text)
         return 0;
@@ -924,22 +2116,39 @@ static int dispatch(sink *out, const char *line)
     if (starts_with_ci(text, "cmd:")) {
         kind = SHELL_CMD;
         text = skip_space(text + 4);
+        explicit_shell = true;
     } else if (starts_with_ci(text, "pwsh:")) {
         kind = SHELL_PWSH;
         text = skip_space(text + 5);
+        explicit_shell = true;
     } else if (starts_with_ci(text, "ps:")) {
         kind = SHELL_PWSH;
         text = skip_space(text + 3);
+        explicit_shell = true;
     } else if (starts_with_ci(text, "tty:")) {
         force_tty = true;
         text = skip_space(text + 4);
         kind = classify(text);
+        explicit_shell = true;
     } else {
         kind = classify(text);
     }
 
     if (!*text)
         return 0;
+
+    /* `set NAME=VALUE` is not a child process: the variable has to outlive
+     * the command, so rice applies it to itself and tells pwsh later. */
+    if (!explicit_shell) {
+        size_t set_word = token_length(text);
+
+        if (token_matches(text, set_word, "set")) {
+            int code;
+
+            if (handle_set(out, text + set_word, &code))
+                return code;
+        }
+    }
 
     {
         int code = execute(out, text, kind, force_tty);
@@ -1014,6 +2223,7 @@ int rice_router_run(rice_console *console)
     }
 
     SetConsoleCtrlHandler(router_ctrl_handler, FALSE);
+    session_close();
     sink_write(&out, "\r\n");
     return 0;
 }

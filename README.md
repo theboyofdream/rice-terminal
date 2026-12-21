@@ -86,6 +86,15 @@ none, and Esc clears it. Text zoom works like a browser: Ctrl+= or Ctrl++ to
 zoom in, Ctrl+- to zoom out, Ctrl+0 to reset, and Ctrl+wheel for the same
 without the keyboard.
 
+Scrollback keeps up to 2,000 lines that scrolled off the top of the window
+(bounded at 262,144 cells, about 4 MiB). Scroll with the mouse wheel, or
+Shift+PageUp / Shift+PageDown to move most of a screen at a time and
+Shift+Home / Shift+End to jump to the oldest kept line or back to the live
+screen. Selection and copy work on the scrolled-back view. Typing snaps back
+to the bottom, and incoming output does not move a view that is already
+scrolled back. A full-screen clear (ED 2, as sent by `cls` and on child
+start) preserves the screen in scrollback; ED 3 clears it.
+
 Router commands:
 
 | input            | where it runs | why                                  |
@@ -242,8 +251,7 @@ honest result. Use `Get-ChildItem -Force`, `Get-Process` and
 ## Roadmap
 
 1. Config file: shell paths, routing rules, theme, zoom level.
-2. Scrollback in the window, so selection and copy reach past the screen.
-3. POSIX backend behind the same `pty`/`console` interfaces.
+2. POSIX backend behind the same `pty`/`console` interfaces.
 
 ## License
 

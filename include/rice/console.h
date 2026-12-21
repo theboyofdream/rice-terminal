@@ -1,8 +1,9 @@
 /* Console: the terminal rice itself runs inside.
  *
- * Opens the host terminal with VT processing enabled. RAW mode is used by
- * the shell relay, LINE mode by the command router (the console handles
- * editing, echo and history).
+ * Opens the host terminal with VT processing enabled. RAW mode leaves input
+ * unprocessed: the router runs its own line editor on top of it (echo,
+ * editing, Tab completion) and the shell relay forwards bytes unchanged.
+ * LINE mode keeps the host console's editing for the one-shot -x path.
  */
 #ifndef RICE_CONSOLE_H
 #define RICE_CONSOLE_H

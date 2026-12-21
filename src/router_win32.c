@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <wctype.h>
 
 typedef enum {
     SHELL_CMD = 0,
@@ -1993,38 +1994,691 @@ static bool is_drive_change(const char *line)
 /* line input                                                         */
 /* ------------------------------------------------------------------ */
 
+/* The interactive router owns the terminal in raw mode, so it also owns
+ * echo, editing and Tab completion. The buffer holds UTF-8 bytes and the
+ * cursor always sits on a codepoint boundary. Tab completes the token before
+ * the cursor: a unique match is inserted as-is (directories get a trailing
+ * '\'); several matches extend to their longest common prefix, and Tab again
+ * with no typing in between lists the candidates below the line.
+ *
+ * Known limits: display width counts codepoints, so wide (CJK) and combining
+ * characters can misplace the cursor; the terminal size is read once per
+ * prompt, so a resize mid-line is not tracked; tokens are whitespace
+ * delimited, so quoted paths with spaces are not completed; and Up/Down
+ * history from the host line editor is not carried over (yet). */
+
+typedef struct {
+    wchar_t *name;
+    bool is_dir;
+} path_match;
+
+typedef struct {
+    sink *out;
+    char *buf;
+    size_t cap;
+    size_t len;
+    size_t cursor;
+    int cols;
+    int prompt_cols;
+    int drawn_abs; /* cursor offset in cells from the start of the prompt */
+    int esc_state; /* 0 none, 1 after ESC, 2 CSI, 3 SS3 */
+    char esc[24];
+    size_t esc_len;
+    unsigned char seq[4];
+    int seq_have;
+    int seq_need;
+    bool tab_armed; /* an ambiguous Tab happened and nothing changed since */
+} line_editor;
+
+typedef enum {
+    EDIT_NONE = 0,
+    EDIT_SUBMIT_CR,
+    EDIT_SUBMIT_LF,
+    EDIT_CANCEL,
+} edit_action;
+
 static char stash[4096];
 static size_t stash_len;
+static bool swallow_lf;
 
-static int read_line(rice_console *console, char *buf, size_t cap)
+static size_t utf8_step(const char *text, size_t len, size_t pos)
 {
-    size_t len = 0;
+    size_t need = utf8_need((unsigned char)text[pos]);
 
-    if (!console)
+    if (need == 0)
+        return pos + 1;
+    if (pos + need > len)
+        return len;
+    return pos + need;
+}
+
+static size_t utf8_prev(const char *text, size_t pos)
+{
+    if (pos == 0)
+        return 0;
+    pos--;
+    while (pos > 0 && ((unsigned char)text[pos] & 0xC0) == 0x80)
+        pos--;
+    return pos;
+}
+
+static int utf8_columns(const char *text, size_t len)
+{
+    int columns = 0;
+    size_t i = 0;
+
+    while (i < len) {
+        if (((unsigned char)text[i] & 0xC0) != 0x80)
+            columns++;
+        i = utf8_step(text, len, i);
+    }
+    return columns;
+}
+
+static void wrap_pos(int width, int cols, int *row, int *col)
+{
+    if (width <= 0) {
+        *row = 0;
+        *col = 0;
+    } else if (width % cols == 0) {
+        *row = width / cols - 1;
+        *col = cols - 1;
+    } else {
+        *row = width / cols;
+        *col = width % cols;
+    }
+}
+
+static void editor_beep(line_editor *ed)
+{
+    sink_write(ed->out, "\a");
+}
+
+static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
+{
+    int old_row, old_col;
+    int end_row, end_col;
+    int cur_row, cur_col;
+    int total = ed->prompt_cols + utf8_columns(ed->buf, ed->len);
+    int cur = ed->prompt_cols + utf8_columns(ed->buf, ed->cursor);
+
+    if (!fresh) {
+        wrap_pos(ed->drawn_abs, ed->cols, &old_row, &old_col);
+        if (old_row > 0)
+            sink_printf(ed->out, "\x1b[%dA", old_row);
+        sink_write(ed->out, "\r\x1b[J");
+    }
+    sink_printf(ed->out, "\x1b[36m%s\x1b[0m", prompt);
+    sink_raw(ed->out, ed->buf, ed->len);
+    wrap_pos(total, ed->cols, &end_row, &end_col);
+    wrap_pos(cur, ed->cols, &cur_row, &cur_col);
+    if (end_row > cur_row)
+        sink_printf(ed->out, "\x1b[%dA", end_row - cur_row);
+    sink_write(ed->out, "\r");
+    if (cur_col > 0)
+        sink_printf(ed->out, "\x1b[%dC", cur_col);
+    ed->drawn_abs = cur;
+}
+
+static void editor_cancel_display(line_editor *ed)
+{
+    int row, col;
+
+    wrap_pos(ed->drawn_abs, ed->cols, &row, &col);
+    if (row > 0)
+        sink_printf(ed->out, "\x1b[%dA", row);
+    sink_write(ed->out, "\r\x1b[J^C\r\n");
+    ed->drawn_abs = 0;
+}
+
+static bool editor_replace(line_editor *ed, size_t from, size_t to,
+                           const char *text, size_t len)
+{
+    size_t tail = ed->len - to;
+
+    if (from + len + tail > ed->cap - 1)
+        return false;
+    memmove(ed->buf + from + len, ed->buf + to, tail + 1);
+    memcpy(ed->buf + from, text, len);
+    ed->len = from + len + tail;
+    ed->cursor = from + len;
+    return true;
+}
+
+static void editor_delete(line_editor *ed, size_t from, size_t to)
+{
+    if (from >= to)
+        return;
+    memmove(ed->buf + from, ed->buf + to, ed->len - to + 1);
+    ed->len -= to - from;
+    ed->cursor = from;
+}
+
+static void editor_insert(line_editor *ed, const char *text, size_t len)
+{
+    if (ed->len + len > ed->cap - 1) {
+        editor_beep(ed);
+        return;
+    }
+    memmove(ed->buf + ed->cursor + len, ed->buf + ed->cursor,
+            ed->len - ed->cursor + 1);
+    memcpy(ed->buf + ed->cursor, text, len);
+    ed->len += len;
+    ed->cursor += len;
+}
+
+static size_t editor_word_left(const line_editor *ed)
+{
+    size_t pos = ed->cursor;
+
+    while (pos > 0) {
+        size_t prev = utf8_prev(ed->buf, pos);
+        char c = ed->buf[prev];
+
+        if (c != ' ' && c != '\t')
+            break;
+        pos = prev;
+    }
+    while (pos > 0) {
+        size_t prev = utf8_prev(ed->buf, pos);
+        char c = ed->buf[prev];
+
+        if (c == ' ' || c == '\t')
+            break;
+        pos = prev;
+    }
+    return pos;
+}
+
+static size_t editor_word_right(const line_editor *ed)
+{
+    size_t pos = ed->cursor;
+
+    while (pos < ed->len) {
+        char c = ed->buf[pos];
+
+        if (c != ' ' && c != '\t')
+            break;
+        pos = utf8_step(ed->buf, ed->len, pos);
+    }
+    while (pos < ed->len) {
+        char c = ed->buf[pos];
+
+        if (c == ' ' || c == '\t')
+            break;
+        pos = utf8_step(ed->buf, ed->len, pos);
+    }
+    return pos;
+}
+
+static int path_match_cmp(const void *a, const void *b)
+{
+    const path_match *ma = a;
+    const path_match *mb = b;
+
+    return _wcsicmp(ma->name, mb->name);
+}
+
+static void editor_complete(line_editor *ed, const char *prompt)
+{
+    size_t start = ed->cursor;
+    size_t to_end = ed->cursor;
+    size_t token_len;
+    size_t sep_idx = (size_t)-1;
+    size_t prefix_len;
+    size_t leaf_len;
+    size_t i;
+    wchar_t *token;
+    wchar_t *leaf;
+    wchar_t *search;
+    path_match *matches = NULL;
+    size_t count = 0, cap = 0;
+    WIN32_FIND_DATAW data;
+    HANDLE find;
+
+    while (start > 0 && ed->buf[start - 1] != ' ' && ed->buf[start - 1] != '\t')
+        start--;
+    token_len = ed->cursor - start;
+
+    token = utf8_range_to_wide(ed->buf + start, token_len);
+    if (!token) {
+        editor_beep(ed);
+        return;
+    }
+    for (i = 0; token[i]; i++)
+        if (token[i] == L'\\' || token[i] == L'/')
+            sep_idx = i;
+
+    prefix_len = sep_idx == (size_t)-1 ? 0 : sep_idx + 1;
+    leaf = token + prefix_len;
+    leaf_len = wcslen(leaf);
+
+    search = malloc((prefix_len + 2) * sizeof(*search));
+    if (!search) {
+        free(token);
+        editor_beep(ed);
+        return;
+    }
+    for (i = 0; i < prefix_len; i++)
+        search[i] = token[i] == L'/' ? L'\\' : token[i];
+    search[prefix_len] = L'*';
+    search[prefix_len + 1] = 0;
+
+    find = FindFirstFileW(search, &data);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(data.cFileName, L".") == 0 ||
+                wcscmp(data.cFileName, L"..") == 0)
+                continue;
+            if (leaf_len &&
+                _wcsnicmp(data.cFileName, leaf, leaf_len) != 0)
+                continue;
+            if (count == cap) {
+                size_t new_cap = cap ? cap * 2 : 16;
+                path_match *grown =
+                    realloc(matches, new_cap * sizeof(*matches));
+
+                if (!grown)
+                    break;
+                matches = grown;
+                cap = new_cap;
+            }
+            {
+                size_t name_len = wcslen(data.cFileName) + 1;
+                wchar_t *name = malloc(name_len * sizeof(*name));
+
+                if (!name)
+                    break;
+                memcpy(name, data.cFileName, name_len * sizeof(*name));
+                matches[count].name = name;
+                matches[count].is_dir =
+                    (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                count++;
+            }
+        } while (FindNextFileW(find, &data));
+        FindClose(find);
+    }
+    free(search);
+
+    if (count == 0) {
+        free(token);
+        free(matches);
+        editor_beep(ed);
+        return;
+    }
+
+    if (count == 1) {
+        size_t name_len = wcslen(matches[0].name);
+        wchar_t *wide = malloc((prefix_len + name_len + 2) * sizeof(*wide));
+        char *utf8 = NULL;
+
+        if (wide) {
+            for (i = 0; i < prefix_len; i++)
+                wide[i] = token[i];
+            memcpy(wide + prefix_len, matches[0].name,
+                   name_len * sizeof(*wide));
+            wide[prefix_len + name_len] = matches[0].is_dir ? L'\\' : 0;
+            wide[prefix_len + name_len + 1] = 0;
+            utf8 = utf8_from_wide(wide);
+            free(wide);
+        }
+        if (!utf8 ||
+            !editor_replace(ed, start, to_end, utf8, strlen(utf8))) {
+            editor_beep(ed);
+        } else {
+            editor_redraw(ed, prompt, false);
+        }
+        free(utf8);
+        ed->tab_armed = false;
+        free(matches[0].name);
+        free(matches);
+        free(token);
+        return;
+    }
+
+    qsort(matches, count, sizeof(*matches), path_match_cmp);
+    {
+        size_t lcp = wcslen(matches[0].name);
+        size_t m;
+
+        for (m = 1; m < count && lcp > 0; m++) {
+            size_t k = 0;
+            size_t other_len = wcslen(matches[m].name);
+
+            while (k < lcp && k < other_len &&
+                   towlower(matches[0].name[k]) ==
+                       towlower(matches[m].name[k]))
+                k++;
+            lcp = k;
+        }
+
+        if (lcp > leaf_len) {
+            wchar_t *wide = malloc((prefix_len + lcp + 1) * sizeof(*wide));
+            char *utf8 = NULL;
+
+            if (wide) {
+                for (i = 0; i < prefix_len; i++)
+                    wide[i] = token[i];
+                memcpy(wide + prefix_len, matches[0].name,
+                       lcp * sizeof(*wide));
+                wide[prefix_len + lcp] = 0;
+                utf8 = utf8_from_wide(wide);
+                free(wide);
+            }
+            if (utf8 &&
+                editor_replace(ed, start, to_end, utf8, strlen(utf8))) {
+                editor_redraw(ed, prompt, false);
+            } else {
+                editor_beep(ed);
+            }
+            free(utf8);
+            ed->tab_armed = true;
+        } else if (!ed->tab_armed) {
+            ed->tab_armed = true;
+        } else {
+            size_t m2;
+
+            sink_write(ed->out, "\r\n");
+            for (m2 = 0; m2 < count; m2++) {
+                char *utf8 = utf8_from_wide(matches[m2].name);
+
+                if (m2)
+                    sink_write(ed->out, "  ");
+                if (utf8) {
+                    sink_raw(ed->out, utf8, strlen(utf8));
+                    free(utf8);
+                }
+                if (matches[m2].is_dir)
+                    sink_write(ed->out, "\\");
+            }
+            sink_write(ed->out, "\r\n");
+            editor_redraw(ed, prompt, true);
+            ed->tab_armed = true;
+        }
+    }
+
+    for (i = 0; i < count; i++)
+        free(matches[i].name);
+    free(matches);
+    free(token);
+}
+
+static bool ctrl_motion(const char *params)
+{
+    return strcmp(params, "5") == 0 || strcmp(params, "1;5") == 0;
+}
+
+static void editor_escape_key(line_editor *ed, const char *params, char final,
+                              const char *prompt)
+{
+    ed->tab_armed = false;
+
+    switch (final) {
+    case 'D':
+        {
+            size_t pos = ctrl_motion(params)
+                             ? editor_word_left(ed)
+                             : utf8_prev(ed->buf, ed->cursor);
+
+            if (pos != ed->cursor) {
+                ed->cursor = pos;
+                editor_redraw(ed, prompt, false);
+            }
+        }
+        break;
+    case 'C':
+        {
+            size_t pos = ctrl_motion(params)
+                             ? editor_word_right(ed)
+                             : (ed->cursor < ed->len
+                                    ? utf8_step(ed->buf, ed->len, ed->cursor)
+                                    : ed->len);
+
+            if (pos != ed->cursor) {
+                ed->cursor = pos;
+                editor_redraw(ed, prompt, false);
+            }
+        }
+        break;
+    case 'H':
+        if (ed->cursor != 0) {
+            ed->cursor = 0;
+            editor_redraw(ed, prompt, false);
+        }
+        break;
+    case 'F':
+        if (ed->cursor != ed->len) {
+            ed->cursor = ed->len;
+            editor_redraw(ed, prompt, false);
+        }
+        break;
+    case '~':
+        {
+            int num = atoi(params);
+
+            if (num == 1 || num == 7) {
+                if (ed->cursor != 0) {
+                    ed->cursor = 0;
+                    editor_redraw(ed, prompt, false);
+                }
+            } else if (num == 4 || num == 8) {
+                if (ed->cursor != ed->len) {
+                    ed->cursor = ed->len;
+                    editor_redraw(ed, prompt, false);
+                }
+            } else if (num == 3 && ed->cursor < ed->len) {
+                size_t next = utf8_step(ed->buf, ed->len, ed->cursor);
+
+                editor_delete(ed, ed->cursor, next);
+                editor_redraw(ed, prompt, false);
+            }
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static edit_action editor_feed(line_editor *ed, const char *prompt,
+                               unsigned char byte)
+{
+    if (ed->esc_state != 0) {
+        if (ed->esc_state == 1) {
+            if (byte == '[') {
+                ed->esc_state = 2;
+                ed->esc_len = 0;
+                return EDIT_NONE;
+            }
+            if (byte == 'O') {
+                ed->esc_state = 3;
+                ed->esc_len = 0;
+                return EDIT_NONE;
+            }
+            if (byte == 0x1b)
+                return EDIT_NONE;
+            ed->esc_state = 0;
+        } else {
+            if (byte >= 0x20 && byte <= 0x3f) {
+                if (ed->esc_len + 1 < sizeof(ed->esc)) {
+                    ed->esc[ed->esc_len++] = (char)byte;
+                    ed->esc[ed->esc_len] = 0;
+                } else {
+                    ed->esc_state = 0;
+                }
+                return EDIT_NONE;
+            }
+            if (byte >= 0x40 && byte <= 0x7e) {
+                ed->esc[ed->esc_len] = 0;
+                editor_escape_key(ed, ed->esc, (char)byte, prompt);
+                ed->esc_state = 0;
+                return EDIT_NONE;
+            }
+            if (byte == 0x1b) {
+                ed->esc_state = 1;
+                ed->esc_len = 0;
+                return EDIT_NONE;
+            }
+            ed->esc_state = 0;
+        }
+    }
+
+    if (ed->seq_need > 0) {
+        if ((byte & 0xC0) == 0x80) {
+            ed->seq[ed->seq_have++] = byte;
+            if (ed->seq_have == ed->seq_need) {
+                editor_insert(ed, (const char *)ed->seq,
+                              (size_t)ed->seq_need);
+                ed->seq_have = 0;
+                ed->seq_need = 0;
+                ed->tab_armed = false;
+                editor_redraw(ed, prompt, false);
+            }
+            return EDIT_NONE;
+        }
+        ed->seq_have = 0;
+        ed->seq_need = 0;
+    }
+
+    if (byte >= 0x80) {
+        if (byte >= 0xC2 && byte <= 0xF4) {
+            ed->seq[0] = byte;
+            ed->seq_have = 1;
+            ed->seq_need = (int)utf8_need(byte);
+        }
+        return EDIT_NONE;
+    }
+
+    if (byte == 0x1b) {
+        ed->esc_state = 1;
+        ed->esc_len = 0;
+        return EDIT_NONE;
+    }
+    if (byte == '\r') {
+        ed->tab_armed = false;
+        return EDIT_SUBMIT_CR;
+    }
+    if (byte == '\n') {
+        ed->tab_armed = false;
+        return EDIT_SUBMIT_LF;
+    }
+    if (byte == 0x03)
+        return EDIT_CANCEL;
+    if (byte == '\t') {
+        editor_complete(ed, prompt);
+        return EDIT_NONE;
+    }
+
+    ed->tab_armed = false;
+    switch (byte) {
+    case 0x7f:
+    case 0x08:
+        if (ed->cursor > 0) {
+            size_t prev = utf8_prev(ed->buf, ed->cursor);
+
+            editor_delete(ed, prev, ed->cursor);
+            editor_redraw(ed, prompt, false);
+        }
+        return EDIT_NONE;
+    case 0x01: /* Ctrl+A */
+        if (ed->cursor != 0) {
+            ed->cursor = 0;
+            editor_redraw(ed, prompt, false);
+        }
+        return EDIT_NONE;
+    case 0x05: /* Ctrl+E */
+        if (ed->cursor != ed->len) {
+            ed->cursor = ed->len;
+            editor_redraw(ed, prompt, false);
+        }
+        return EDIT_NONE;
+    case 0x0b: /* Ctrl+K */
+        if (ed->cursor < ed->len) {
+            ed->len = ed->cursor;
+            ed->buf[ed->len] = 0;
+            editor_redraw(ed, prompt, false);
+        }
+        return EDIT_NONE;
+    case 0x15: /* Ctrl+U */
+        if (ed->cursor > 0) {
+            editor_delete(ed, 0, ed->cursor);
+            editor_redraw(ed, prompt, false);
+        }
+        return EDIT_NONE;
+    case 0x17: /* Ctrl+W */
+        if (ed->cursor > 0) {
+            size_t target = editor_word_left(ed);
+
+            if (target != ed->cursor) {
+                editor_delete(ed, target, ed->cursor);
+                editor_redraw(ed, prompt, false);
+            }
+        }
+        return EDIT_NONE;
+    case 0x04: /* Ctrl+D */
+        if (ed->len == 0)
+            editor_beep(ed);
+        return EDIT_NONE;
+    default:
+        break;
+    }
+
+    if (byte >= 0x20) {
+        char ch = (char)byte;
+
+        editor_insert(ed, &ch, 1);
+        editor_redraw(ed, prompt, false);
+    }
+    return EDIT_NONE;
+}
+
+static int read_line(sink *out, rice_console *console, const char *prompt,
+                     char *buf, size_t cap)
+{
+    line_editor ed;
+
+    if (!console || cap == 0)
         return -1;
 
     /* Serve anything left over from a pasted multi-line block first. */
     if (stash_len) {
         size_t i;
+        size_t take;
+        size_t next;
 
-        for (i = 0; i < stash_len && stash[i] != '\n'; i++)
+        for (i = 0; i < stash_len && stash[i] != '\n' && stash[i] != '\r'; i++)
             ;
-        if (i < stash_len) {
-            size_t take = RICE_MIN(i, cap - 1);
-
-            memcpy(buf, stash, take);
-            len = take;
-            memmove(stash, stash + i + 1, stash_len - i - 1);
-            stash_len -= i + 1;
-            buf[len] = 0;
-            return (int)len;
+        take = RICE_MIN(i, cap - 1);
+        memcpy(buf, stash, take);
+        next = i;
+        if (next < stash_len) {
+            if (stash[next] == '\r' && next + 1 < stash_len &&
+                stash[next + 1] == '\n')
+                next += 2;
+            else
+                next++;
         }
-        len = RICE_MIN(stash_len, cap - 1);
-        memcpy(buf, stash, len);
-        stash_len = 0;
-        buf[len] = 0;
-        return (int)len;
+        memmove(stash, stash + next, stash_len - next);
+        stash_len -= next;
+        buf[take] = 0;
+        sink_raw(out, buf, take);
+        sink_write(out, "\r\n");
+        return (int)take;
     }
+
+    memset(&ed, 0, sizeof(ed));
+    ed.out = out;
+    ed.buf = buf;
+    ed.cap = cap;
+    ed.cols = 80;
+    {
+        int cols = 0, rows = 0;
+
+        if (rice_console_size(console, &cols, &rows) && cols > 0)
+            ed.cols = cols;
+    }
+    ed.prompt_cols = utf8_columns(prompt, strlen(prompt));
+    ed.drawn_abs = ed.prompt_cols;
+    buf[0] = 0;
 
     for (;;) {
         char chunk[512];
@@ -2034,20 +2688,45 @@ static int read_line(rice_console *console, char *buf, size_t cap)
         if (got < 0)
             return -1;
         if (got == 0)
-            return (int)len;
+            return (int)ed.len;
 
         for (i = 0; i < got; i++) {
-            if (chunk[i] == '\n') {
-                stash_len = (size_t)(got - i - 1);
-                if (stash_len)
-                    memcpy(stash, chunk + i + 1, stash_len);
-                buf[len] = 0;
-                return (int)len;
+            unsigned char byte = (unsigned char)chunk[i];
+            edit_action action;
+
+            if (swallow_lf) {
+                swallow_lf = false;
+                if (byte == '\n')
+                    continue;
             }
-            if (chunk[i] == '\r')
-                continue;
-            if (len + 1 < cap)
-                buf[len++] = chunk[i];
+
+            action = editor_feed(&ed, prompt, byte);
+            if (action == EDIT_CANCEL) {
+                editor_cancel_display(&ed);
+                return 0;
+            }
+            if (action == EDIT_SUBMIT_CR || action == EDIT_SUBMIT_LF) {
+                size_t next = (size_t)i + 1;
+
+                if (ed.cursor != ed.len) {
+                    ed.cursor = ed.len;
+                    editor_redraw(&ed, prompt, false);
+                }
+                sink_write(out, "\r\n");
+                if (action == EDIT_SUBMIT_CR && next < (size_t)got &&
+                    chunk[next] == '\n') {
+                    next++;
+                } else if (action == EDIT_SUBMIT_CR && next == (size_t)got) {
+                    swallow_lf = true;
+                }
+                if (next < (size_t)got) {
+                    stash_len = (size_t)got - next;
+                    if (stash_len > sizeof(stash))
+                        stash_len = sizeof(stash);
+                    memcpy(stash, chunk + next, stash_len);
+                }
+                return (int)ed.len;
+            }
         }
     }
 }
@@ -2074,11 +2753,9 @@ bool rice_router_prompt_text(char *buf, size_t cap)
     return true;
 }
 
-static void print_prompt(sink *out)
+static void print_prompt(sink *out, char *text, size_t cap)
 {
-    char text[4096];
-
-    if (!rice_router_prompt_text(text, sizeof(text)))
+    if (!rice_router_prompt_text(text, cap))
         strcpy(text, "> ");
     sink_printf(out, "\x1b[36m%s\x1b[0m", text);
 }
@@ -2277,13 +2954,14 @@ int rice_router_run(rice_console *console)
                 RICE_VERSION_STRING);
 
     for (;;) {
+        char prompt[4096];
         int len;
 
         if (out.last && out.last != '\n')
             sink_write(&out, "\r\n");
-        print_prompt(&out);
+        print_prompt(&out, prompt, sizeof(prompt));
 
-        len = read_line(console, line, sizeof(line));
+        len = read_line(&out, console, prompt, line, sizeof(line));
         if (len < 0)
             break;
         if (len == 0)

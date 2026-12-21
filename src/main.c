@@ -199,7 +199,9 @@ int main(int argc, char **argv)
     }
 
     if (!shell && !command) {
-        rice_console *console = rice_console_open(RICE_CONSOLE_LINE, true);
+        /* The router runs its own raw-mode line editor (editing, echo and
+         * Tab completion); the host line editor cannot be intercepted. */
+        rice_console *console = rice_console_open(RICE_CONSOLE_RAW, true);
         int code;
 
         if (!console) {

@@ -2917,7 +2917,12 @@ static bool reopen_parent_shell(rice_console *console, const wchar_t *cwd)
     parent_shell_path(exe, RICE_ARRAY_LEN(exe));
     if (!exe[0])
         return false;
-    _snwprintf(command, RICE_ARRAY_LEN(command), L"\"%s\"", exe);
+    /* -NoLogo keeps a restarted PowerShell from printing its banner; cmd
+     * has none. The profile still loads, so aliases and functions stay. */
+    if (strcmp(shell_name(exe), "cmd") == 0)
+        _snwprintf(command, RICE_ARRAY_LEN(command), L"\"%s\"", exe);
+    else
+        _snwprintf(command, RICE_ARRAY_LEN(command), L"\"%s\" -NoLogo", exe);
     command[RICE_ARRAY_LEN(command) - 1] = 0;
 
     rice_console_suspend(console);

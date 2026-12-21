@@ -71,7 +71,10 @@ Home/End, Delete, Ctrl+A/E/U/K/W, Ctrl+C to cancel the line, and Tab completes
 file and directory paths relative to the working directory. A unique match is
 inserted (directories get a trailing `\`), several matches first extend to
 their longest common prefix, and a second Tab with no typing in between lists
-the candidates. `-x` keeps the host terminal's own line editing.
+the candidates. Executed lines feed a session history, and the rest of the
+most recent entry that extends the line is shown after the cursor as dim
+ghost text: Right at the end of the line accepts it, Esc dismisses it. `-x`
+keeps the host terminal's own line editing.
 
 On exit, if `cd` moved the working directory, rice starts your shell again
 in that directory (cmd or PowerShell, told from the process tree) and waits

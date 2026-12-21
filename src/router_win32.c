@@ -2001,11 +2001,19 @@ static bool is_drive_change(const char *line)
  * '\'); several matches extend to their longest common prefix, and Tab again
  * with no typing in between lists the candidates below the line.
  *
+ * Executed lines are also kept in a small session history, and the rest of
+ * the most recent entry that extends the current line is shown after the
+ * cursor as dim ghost text. Right at the end of the line accepts it, Esc
+ * dismisses it, and it is only drawn when it fits on the current row.
+ *
  * Known limits: display width counts codepoints, so wide (CJK) and combining
  * characters can misplace the cursor; the terminal size is read once per
  * prompt, so a resize mid-line is not tracked; tokens are whitespace
  * delimited, so quoted paths with spaces are not completed; and Up/Down
- * history from the host line editor is not carried over (yet). */
+ * history recall from the host line editor is not carried over (yet). */
+
+#define RICE_ROUTER_HISTORY_MAX 32
+#define RICE_ROUTER_HISTORY_LINE 1024
 
 typedef struct {
     wchar_t *name;
@@ -2028,6 +2036,9 @@ typedef struct {
     int seq_have;
     int seq_need;
     bool tab_armed; /* an ambiguous Tab happened and nothing changed since */
+    char suggestion[RICE_ROUTER_HISTORY_LINE]; /* ghost suffix, not in buf */
+    size_t suggestion_len;
+    bool suggestion_dismissed;
 } line_editor;
 
 typedef enum {
@@ -2075,6 +2086,108 @@ static int utf8_columns(const char *text, size_t len)
     return columns;
 }
 
+/* ---------------------------------------------------------------- */
+/* session history                                                   */
+/* ---------------------------------------------------------------- */
+
+static char router_history[RICE_ROUTER_HISTORY_MAX][RICE_ROUTER_HISTORY_LINE];
+static size_t router_history_count;
+
+/* Records an executed line. Empty, whitespace-only, overlong and repeated
+ * lines are skipped; the oldest entry drops out when the ring is full. */
+static void router_history_add(const char *line, size_t len)
+{
+    size_t i;
+
+    if (len == 0 || len >= RICE_ROUTER_HISTORY_LINE)
+        return;
+    for (i = 0; i < len; i++)
+        if (line[i] != ' ' && line[i] != '\t')
+            break;
+    if (i == len)
+        return;
+    if (router_history_count > 0 &&
+        strcmp(router_history[router_history_count - 1], line) == 0)
+        return;
+    if (router_history_count == RICE_ROUTER_HISTORY_MAX) {
+        memmove(router_history[0], router_history[1],
+                (RICE_ROUTER_HISTORY_MAX - 1) * RICE_ROUTER_HISTORY_LINE);
+        router_history_count--;
+    }
+    memcpy(router_history[router_history_count], line, len);
+    router_history[router_history_count][len] = 0;
+    router_history_count++;
+}
+
+/* Suffix of the most recent history entry that starts with `line` (ASCII
+ * case-insensitive, the entry's own casing is kept), or 0. Control bytes
+ * never reach the screen from history. */
+static size_t router_history_suggest(const char *line, size_t len, char *out,
+                                     size_t cap)
+{
+    size_t i;
+
+    if (len == 0)
+        return 0;
+    for (i = 0; i < len; i++)
+        if ((unsigned char)line[i] < 0x20 || line[i] == 0x7f)
+            return 0;
+    for (i = router_history_count; i > 0; i--) {
+        const char *entry = router_history[i - 1];
+        size_t entry_len = strlen(entry);
+        size_t suffix_len;
+        size_t k;
+
+        if (entry_len <= len)
+            continue;
+        for (k = 0; k < len; k++) {
+            unsigned char a = (unsigned char)entry[k];
+            unsigned char b = (unsigned char)line[k];
+
+            if (a >= 'A' && a <= 'Z')
+                a = (unsigned char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z')
+                b = (unsigned char)(b - 'A' + 'a');
+            if (a != b)
+                break;
+        }
+        if (k < len)
+            continue;
+        suffix_len = entry_len - len;
+        if (suffix_len + 1 > cap)
+            continue;
+        for (k = 0; k < suffix_len; k++)
+            if ((unsigned char)entry[len + k] < 0x20 ||
+                entry[len + k] == 0x7f)
+                break;
+        if (k < suffix_len)
+            continue;
+        memcpy(out, entry + len, suffix_len);
+        out[suffix_len] = 0;
+        return suffix_len;
+    }
+    return 0;
+}
+
+/* Decides what ghost text the current line shows. Visual only: nothing here
+ * ever enters the buffer, and only a suffix that fits on the row is shown. */
+static void editor_update_suggestion(line_editor *ed)
+{
+    size_t len;
+
+    ed->suggestion_len = 0;
+    if (ed->cursor != ed->len || ed->len == 0 || ed->suggestion_dismissed)
+        return;
+    len = router_history_suggest(ed->buf, ed->len, ed->suggestion,
+                                 sizeof(ed->suggestion));
+    if (len == 0)
+        return;
+    if (ed->prompt_cols + utf8_columns(ed->buf, ed->len) +
+            utf8_columns(ed->suggestion, len) >= ed->cols)
+        return;
+    ed->suggestion_len = len;
+}
+
 static void wrap_pos(int width, int cols, int *row, int *col)
 {
     if (width <= 0) {
@@ -2102,6 +2215,7 @@ static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
     int total = ed->prompt_cols + utf8_columns(ed->buf, ed->len);
     int cur = ed->prompt_cols + utf8_columns(ed->buf, ed->cursor);
 
+    editor_update_suggestion(ed);
     if (!fresh) {
         wrap_pos(ed->drawn_abs, ed->cols, &old_row, &old_col);
         if (old_row > 0)
@@ -2110,6 +2224,13 @@ static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
     }
     sink_printf(ed->out, "\x1b[36m%s\x1b[0m", prompt);
     sink_raw(ed->out, ed->buf, ed->len);
+    /* Ghost text after the line. It is only shown when it fits on this row,
+     * so the cursor math below (which ignores it) stays correct. */
+    if (ed->suggestion_len) {
+        sink_write(ed->out, "\x1b[2m");
+        sink_raw(ed->out, ed->suggestion, ed->suggestion_len);
+        sink_write(ed->out, "\x1b[0m");
+    }
     wrap_pos(total, ed->cols, &end_row, &end_col);
     wrap_pos(cur, ed->cols, &cur_row, &cur_col);
     if (end_row > cur_row)
@@ -2129,6 +2250,17 @@ static void editor_cancel_display(line_editor *ed)
         sink_printf(ed->out, "\x1b[%dA", row);
     sink_write(ed->out, "\r\x1b[J^C\r\n");
     ed->drawn_abs = 0;
+}
+
+/* Hides the ghost text until the next edit or cursor move. */
+static void editor_dismiss(line_editor *ed, const char *prompt)
+{
+    ed->esc_state = 0;
+    ed->suggestion_dismissed = true;
+    if (ed->suggestion_len) {
+        ed->suggestion_len = 0;
+        editor_redraw(ed, prompt, false);
+    }
 }
 
 static bool editor_replace(line_editor *ed, size_t from, size_t to,
@@ -2412,6 +2544,7 @@ static void editor_escape_key(line_editor *ed, const char *params, char final,
                               const char *prompt)
 {
     ed->tab_armed = false;
+    ed->suggestion_dismissed = false;
 
     switch (final) {
     case 'D':
@@ -2427,7 +2560,13 @@ static void editor_escape_key(line_editor *ed, const char *params, char final,
         }
         break;
     case 'C':
-        {
+        /* Right at the end of the line accepts the ghost text: it is the
+         * only way to "move right" there, so nothing is taken away. */
+        if (ed->cursor == ed->len && ed->suggestion_len) {
+            editor_insert(ed, ed->suggestion, ed->suggestion_len);
+            ed->suggestion_len = 0;
+            editor_redraw(ed, prompt, false);
+        } else {
             size_t pos = ctrl_motion(params)
                              ? editor_word_right(ed)
                              : (ed->cursor < ed->len
@@ -2496,7 +2635,8 @@ static edit_action editor_feed(line_editor *ed, const char *prompt,
             }
             if (byte == 0x1b)
                 return EDIT_NONE;
-            ed->esc_state = 0;
+            /* A lone Esc: dismiss the ghost text, then handle the byte. */
+            editor_dismiss(ed, prompt);
         } else {
             if (byte >= 0x20 && byte <= 0x3f) {
                 if (ed->esc_len + 1 < sizeof(ed->esc)) {
@@ -2682,13 +2822,22 @@ static int read_line(sink *out, rice_console *console, const char *prompt,
 
     for (;;) {
         char chunk[512];
-        int got = rice_console_read(console, chunk, sizeof(chunk), -1);
+        /* A lone Esc is indistinguishable from the start of an escape
+         * sequence until the next byte arrives: wait briefly, then treat it
+         * as Esc (which dismisses the ghost text). */
+        int timeout = ed.esc_state == 1 ? 40 : -1;
+        int got = rice_console_read(console, chunk, sizeof(chunk), timeout);
         int i;
 
         if (got < 0)
             return -1;
-        if (got == 0)
+        if (got == 0) {
+            if (ed.esc_state == 1) {
+                editor_dismiss(&ed, prompt);
+                continue;
+            }
             return (int)ed.len;
+        }
 
         for (i = 0; i < got; i++) {
             unsigned char byte = (unsigned char)chunk[i];
@@ -2708,9 +2857,16 @@ static int read_line(sink *out, rice_console *console, const char *prompt,
             if (action == EDIT_SUBMIT_CR || action == EDIT_SUBMIT_LF) {
                 size_t next = (size_t)i + 1;
 
+                ed.suggestion_dismissed = true;
                 if (ed.cursor != ed.len) {
                     ed.cursor = ed.len;
                     editor_redraw(&ed, prompt, false);
+                }
+                /* The ghost text is on screen but not in the buffer: erase
+                 * it so the submitted line shows exactly what will run. */
+                if (ed.suggestion_len) {
+                    ed.suggestion_len = 0;
+                    sink_write(out, "\x1b[K");
                 }
                 sink_write(out, "\r\n");
                 if (action == EDIT_SUBMIT_CR && next < (size_t)got &&
@@ -3010,6 +3166,7 @@ int rice_router_run(rice_console *console)
             break;
         if (len == 0)
             continue;
+        router_history_add(line, (size_t)len);
 
         {
             int code = dispatch(&out, line);

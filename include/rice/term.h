@@ -54,6 +54,14 @@ bool rice_term_alt_screen(const rice_term *term);
  * prompt marker attached to the right line. */
 int rice_term_scroll_count(const rice_term *term);
 
+/* Scrollback: lines that left the top of the screen, oldest first. A host
+ * draws row `y` of a view scrolled back `n` lines from the live screen as
+ * history[history_lines - n + y], or the live grid when that index is past
+ * the end of the history. */
+int rice_term_history_lines(const rice_term *term);
+const rice_term_cell *rice_term_history_cell_at(const rice_term *term, int line,
+                                                int x);
+
 /* NULL when x or y is outside the grid. */
 const rice_term_cell *rice_term_cell_at(const rice_term *term, int x, int y);
 

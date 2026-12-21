@@ -7,6 +7,17 @@
 #define RICE_CSI_PARAMS 16
 #define RICE_OSC_MAX 255
 
+/* Scrollback budget, in lines and in cells (16 bytes each). The cell limit is
+ * what actually bounds memory: 262144 cells is about 4 MiB at any width. */
+#define RICE_HISTORY_MAX_LINES 2000
+#define RICE_HISTORY_MAX_CELLS 262144
+
+typedef struct {
+    rice_term_cell *cells;
+    int cols; /* cells of valid content */
+    int cap;  /* cells allocated */
+} rice_history_line;
+
 enum parser_state {
     PS_GROUND = 0,
     PS_ESCAPE,
@@ -28,6 +39,13 @@ struct rice_term {
     bool cursor_visible;
     int scroll_top, scroll_bottom;
     int scroll_count;
+
+    /* Scrollback. Oldest line first: history[history_head] is the top of the
+     * buffer, and the ring wraps at RICE_HISTORY_MAX_LINES. */
+    rice_history_line *history;
+    int history_len;
+    int history_head;
+    int history_cells;
 
     uint32_t fg, bg;
     uint16_t flags;
@@ -219,6 +237,94 @@ static void move_to(rice_term *term, int x, int y)
     term->wrap_pending = false;
 }
 
+/* ---------------------------------------------------------------- */
+/* scrollback                                                       */
+/* ---------------------------------------------------------------- */
+
+static void history_clear(rice_term *term)
+{
+    int i;
+
+    if (!term->history)
+        return;
+    for (i = 0; i < RICE_HISTORY_MAX_LINES; i++) {
+        free(term->history[i].cells);
+        term->history[i].cells = NULL;
+        term->history[i].cols = 0;
+        term->history[i].cap = 0;
+    }
+    term->history_len = 0;
+    term->history_head = 0;
+    term->history_cells = 0;
+}
+
+/* Drops the oldest line but keeps its buffer: a long session reuses the ring
+ * slots instead of allocating once per scrolled line. */
+static void history_drop_oldest(rice_term *term)
+{
+    rice_history_line *line;
+
+    if (term->history_len <= 0)
+        return;
+    line = &term->history[term->history_head];
+    term->history_cells -= line->cols;
+    line->cols = 0;
+    term->history_head = (term->history_head + 1) % RICE_HISTORY_MAX_LINES;
+    term->history_len--;
+}
+
+static void history_push_line(rice_term *term, const rice_term_cell *cells)
+{
+    rice_history_line *slot;
+    rice_term_cell *grown;
+
+    if (!term->history || term->cols <= 0 || term->cols > RICE_HISTORY_MAX_CELLS)
+        return;
+    while (term->history_len == RICE_HISTORY_MAX_LINES ||
+           term->history_cells + term->cols > RICE_HISTORY_MAX_CELLS)
+        history_drop_oldest(term);
+    slot = &term->history[(term->history_head + term->history_len) %
+                          RICE_HISTORY_MAX_LINES];
+    if (slot->cap < term->cols) {
+        grown = realloc(slot->cells, (size_t)term->cols * sizeof(*grown));
+        if (!grown)
+            return;
+        slot->cells = grown;
+        slot->cap = term->cols;
+    }
+    memcpy(slot->cells, cells, (size_t)term->cols * sizeof(*cells));
+    slot->cols = term->cols;
+    term->history_len++;
+    term->history_cells += term->cols;
+}
+
+static bool row_is_blank(const rice_term *term, int y)
+{
+    const rice_term_cell *row = term->cells + (size_t)y * (size_t)term->cols;
+    int x;
+
+    for (x = 0; x < term->cols; x++)
+        if (row[x].codepoint != 0 && row[x].codepoint != ' ')
+            return false;
+    return true;
+}
+
+/* A full-screen clear (ED 2) is how `cls` and every ConPTY child starts. Keep
+ * the visible lines in scrollback instead of dropping them, so a TUI that
+ * clears on startup does not take the shell history with it. ED 3 also drops
+ * the scrollback, which is what rice's own `cls` asks for. */
+static void history_push_screen(rice_term *term)
+{
+    int last = term->rows - 1, y;
+
+    if (term->alt)
+        return;
+    while (last >= 0 && row_is_blank(term, last))
+        last--;
+    for (y = 0; y <= last; y++)
+        history_push_line(term, term->cells + (size_t)y * (size_t)term->cols);
+}
+
 static void scroll_up_region(rice_term *term, int top, int bottom, int count)
 {
     int height = bottom - top + 1;
@@ -227,11 +333,19 @@ static void scroll_up_region(rice_term *term, int top, int bottom, int count)
         return;
     if (count > height)
         count = height;
-    if (count < height)
+    if (count < height) {
+        if (!term->alt && top == 0 && bottom == term->rows - 1) {
+            int y;
+
+            for (y = 0; y < count; y++)
+                history_push_line(term,
+                                  term->cells + (size_t)y * (size_t)term->cols);
+        }
         memmove(term->cells + top * term->cols,
                 term->cells + (top + count) * term->cols,
                 (size_t)(height - count) * (size_t)term->cols *
                     sizeof(rice_term_cell));
+    }
     fill_cells(term, term->cells + (bottom - count + 1) * term->cols,
                count * term->cols);
     if (!term->alt && top == 0 && bottom == term->rows - 1)
@@ -576,8 +690,26 @@ static void erase_display(rice_term *term, int mode)
             clear_row(term, y, 0, term->cols);
         clear_row(term, term->cy, 0, term->cx + 1);
         break;
-    default:
+    case 2: {
+        FILE *log = fopen("C:\\Users\\abhishek.c\\AppData\\Local\\Temp\\opencode\\ed.log", "a");
+
+        if (log) {
+            fprintf(log, "ed2 alt=%d rows=%d hist=%d\n", term->alt ? 1 : 0,
+                    term->rows, term->history_len);
+            fclose(log);
+        }
+        history_push_screen(term);
         clear_screen(term);
+        if (log = fopen("C:\\Users\\abhishek.c\\AppData\\Local\\Temp\\opencode\\ed.log", "a")) {
+            fprintf(log, "after push hist=%d\n", term->history_len);
+            fclose(log);
+        }
+        break;
+    }
+    case 3:
+        history_clear(term);
+        break;
+    default:
         break;
     }
 }
@@ -1119,6 +1251,7 @@ rice_term *rice_term_new(int cols, int rows)
     term->cursor_visible = true;
     term->scroll_top = 0;
     term->scroll_bottom = rows - 1;
+    term->history = calloc(RICE_HISTORY_MAX_LINES, sizeof(*term->history));
     set_default_colors(term);
     fill_cells(term, term->cells, cols * rows);
     return term;
@@ -1128,6 +1261,8 @@ void rice_term_free(rice_term *term)
 {
     if (!term)
         return;
+    history_clear(term);
+    free(term->history);
     free(term->parked_cells);
     free(term->cells);
     free(term);
@@ -1139,6 +1274,7 @@ void rice_term_reset(rice_term *term)
         return;
     if (term->alt)
         leave_alt_screen(term);
+    history_clear(term);
     clear_screen(term);
     set_default_colors(term);
     term->cx = 0;
@@ -1223,6 +1359,26 @@ bool rice_term_alt_screen(const rice_term *term)
 int rice_term_scroll_count(const rice_term *term)
 {
     return term ? term->scroll_count : 0;
+}
+
+int rice_term_history_lines(const rice_term *term)
+{
+    return term ? term->history_len : 0;
+}
+
+/* line 0 is the oldest line still kept. NULL when the line or column is gone
+ * (older lines can be narrower than the grid after a resize). */
+const rice_term_cell *rice_term_history_cell_at(const rice_term *term, int line,
+                                                int x)
+{
+    const rice_history_line *entry;
+
+    if (!term || !term->history || line < 0 || line >= term->history_len)
+        return NULL;
+    entry = &term->history[(term->history_head + line) % RICE_HISTORY_MAX_LINES];
+    if (x < 0 || x >= entry->cols)
+        return NULL;
+    return &entry->cells[x];
 }
 
 const rice_term_cell *rice_term_cell_at(const rice_term *term, int x, int y)

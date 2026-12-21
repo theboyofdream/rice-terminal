@@ -115,6 +115,9 @@ typedef struct {
     int sel_ax, sel_ay;
     int sel_bx, sel_by;
 
+    /* Lines scrolled back from the live screen; 0 is the bottom. */
+    int scroll_offset;
+
     wchar_t history[GUI_HISTORY_MAX][GUI_LINE_MAX];
     int history_count;
     int history_index;
@@ -278,8 +281,16 @@ static void feed_text(gui_app *app, const char *text)
 
 static void feed_bytes(gui_app *app, const char *data, size_t len)
 {
-    if (app->term && len)
+    if (app->term && len) {
+        FILE *f = fopen("C:\\Users\\abhishek.c\\AppData\\Local\\Temp\\opencode\\raw2.bin",
+                        "ab");
+
+        if (f) {
+            fwrite(data, 1, len, f);
+            fclose(f);
+        }
         rice_term_feed(app->term, data, len);
+    }
 }
 
 static size_t wide_to_utf8(const wchar_t *text, int len, char *dst, size_t cap)
@@ -330,6 +341,7 @@ static wchar_t *clipboard_text(gui_app *app)
 
 static void gui_show_prompt(gui_app *app);
 static void selection_clear(gui_app *app);
+static void gui_scroll(gui_app *app, int lines);
 
 static void gui_update_title(gui_app *app)
 {
@@ -402,10 +414,15 @@ static void gui_show_prompt(gui_app *app)
 
     if (!app->term)
         return;
+    /* A full-screen child (or one killed mid-frame) can leave the cursor in
+     * the middle of, or at the start of, its last row. Start the prompt on a
+     * clean line instead of writing over those leftovers. */
     if (rice_term_cursor_x(app->term) > 0)
         feed_text(app, "\r\n");
+    feed_text(app, "\x1b[K");
     if (!rice_router_prompt_text(text, sizeof(text)))
         strcpy(text, "> ");
+    app->scroll_offset = 0;
 
     app->prompt_x = rice_term_cursor_x(app->term);
     app->prompt_y = rice_term_cursor_y(app->term);
@@ -676,6 +693,7 @@ static void gui_submit(gui_app *app)
     history_add(app);
     app->prompt_active = false;
     app->running = true;
+    app->scroll_offset = 0;
     selection_clear(app);
     InterlockedExchange(&app->raw_input, 0);
     input_clear(app);
@@ -739,6 +757,9 @@ static void raw_key(gui_app *app, WPARAM key)
     char data[8];
     int len = 0;
     const char *sequence = NULL;
+
+    if (app->scroll_offset)
+        gui_scroll(app, -app->scroll_offset);
 
     switch (key) {
     case VK_RETURN:
@@ -839,6 +860,8 @@ static void line_key(gui_app *app, WPARAM key)
 
     if (app->running)
         return;
+    if (app->scroll_offset)
+        gui_scroll(app, -app->scroll_offset);
 
     switch (key) {
     case VK_RETURN:
@@ -919,6 +942,9 @@ static void gui_char(gui_app *app, wchar_t ch)
      * WM_KEYDOWN clears the flag. */
     if (app->swallow_char)
         return;
+    /* Typing means "take me back to the prompt", like a browser's Home. */
+    if (app->scroll_offset)
+        gui_scroll(app, -app->scroll_offset);
     if (ch >= 0x20 && app->sel_active)
         selection_clear(app);
     if (app->raw_input) {
@@ -1197,6 +1223,17 @@ static void selection_bounds(const gui_app *app, int *x0, int *y0, int *x1,
     *y1 = forwards ? app->sel_by : app->sel_ay;
 }
 
+/* Maps a row of the visible view onto the live grid or the scrollback. */
+static const rice_term_cell *view_cell(const gui_app *app, int x, int y)
+{
+    int history = rice_term_history_lines(app->term);
+    int line = history - app->scroll_offset + y;
+
+    if (line < history)
+        return rice_term_history_cell_at(app->term, line, x);
+    return rice_term_cell_at(app->term, x, line - history);
+}
+
 static bool cell_at_point(gui_app *app, int px, int py, int *x, int *y)
 {
     int cx, cy;
@@ -1283,7 +1320,7 @@ static char *selection_text(gui_app *app, size_t *out_len)
         int last = y == y1 ? x1 : app->cols - 1;
 
         for (; x <= last; x++) {
-            const rice_term_cell *cell = rice_term_cell_at(app->term, x, y);
+            const rice_term_cell *cell = view_cell(app, x, y);
 
             if (!cell || cell->width == 0)
                 continue;
@@ -1388,7 +1425,7 @@ static void paint(gui_app *app, HDC target)
                 int x = 0;
 
                 while (x < cols) {
-                    const rice_term_cell *cell = rice_term_cell_at(app->term, x, y);
+                    const rice_term_cell *cell = view_cell(app, x, y);
                     uint32_t fg, bg;
                     uint16_t flags;
                     int start, used = 0;
@@ -1403,7 +1440,7 @@ static void paint(gui_app *app, HDC target)
                     start = x;
 
                     while (x < cols) {
-                        const rice_term_cell *next = rice_term_cell_at(app->term, x, y);
+                        const rice_term_cell *next = view_cell(app, x, y);
                         uint32_t next_fg, next_bg;
 
                         if (!next || next->width == 0) {
@@ -1483,8 +1520,7 @@ static void paint(gui_app *app, HDC target)
                 FillRect(app->mem_dc, &area, app->sel_brush);
 
                 for (x = first; x <= last; x++) {
-                    const rice_term_cell *cell =
-                        rice_term_cell_at(app->term, x, row);
+                    const rice_term_cell *cell = view_cell(app, x, row);
                     wchar_t glyph[4];
                     RECT box;
                     int used;
@@ -1501,7 +1537,7 @@ static void paint(gui_app *app, HDC target)
             }
         }
 
-        if (app->focused && app->cursor_on &&
+        if (app->scroll_offset == 0 && app->focused && app->cursor_on &&
             rice_term_cursor_visible(app->term)) {
             int cx = rice_term_cursor_x(app->term);
             int cy = rice_term_cursor_y(app->term);
@@ -1570,6 +1606,8 @@ static void gui_layout(gui_app *app, bool reprint)
 
     app->cols = cols;
     app->rows = rows;
+    if (app->scroll_offset > rice_term_history_lines(app->term))
+        app->scroll_offset = rice_term_history_lines(app->term);
     InterlockedExchange(&app->shared_cols, cols);
     InterlockedExchange(&app->shared_rows, rows);
 
@@ -1638,6 +1676,33 @@ static void gui_zoom(gui_app *app, int direction)
     gui_layout(app, true);
 }
 
+/* Positive `lines` goes back into scrollback, negative towards the live
+ * screen. Selection is cleared because the cells under it move. */
+static void gui_scroll(gui_app *app, int lines)
+{
+    int history, offset;
+    FILE *log = fopen("C:\\Users\\abhishek.c\\AppData\\Local\\Temp\\opencode\\scroll.log", "a");
+
+    if (log) {
+        fprintf(log, "scroll %d history %d rows %d\n", lines,
+                app->term ? rice_term_history_lines(app->term) : -1, app->rows);
+        fclose(log);
+    }
+    if (!app->term)
+        return;
+    history = rice_term_history_lines(app->term);
+    offset = app->scroll_offset + lines;
+    if (offset < 0)
+        offset = 0;
+    if (offset > history)
+        offset = history;
+    if (offset == app->scroll_offset)
+        return;
+    app->scroll_offset = offset;
+    selection_clear(app);
+    InvalidateRect(app->hwnd, NULL, FALSE);
+}
+
 static void drain_output(gui_app *app)
 {
     char *data = NULL;
@@ -1653,9 +1718,19 @@ static void drain_output(gui_app *app)
     LeaveCriticalSection(&app->out_lock);
 
     if (data) {
+        int before = rice_term_history_lines(app->term);
+
         feed_bytes(app, data, len);
         free(data);
         gui_update_title(app);
+        /* Reading back through history should not jump when output arrives:
+         * keep the view on the same lines unless it was already at the
+         * bottom. */
+        if (app->scroll_offset > 0 && app->term) {
+            app->scroll_offset += rice_term_history_lines(app->term) - before;
+            if (app->scroll_offset > rice_term_history_lines(app->term))
+                app->scroll_offset = rice_term_history_lines(app->term);
+        }
     }
     InvalidateRect(app->hwnd, NULL, FALSE);
 }
@@ -1832,6 +1907,10 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam,
             gui_zoom(app, GET_WHEEL_DELTA_WPARAM(wparam) > 0 ? 1 : -1);
             return 0;
         }
+        if (app) {
+            gui_scroll(app, GET_WHEEL_DELTA_WPARAM(wparam) > 0 ? 3 : -3);
+            return 0;
+        }
         break;
     case WM_KEYDOWN:
         if (app) {
@@ -1879,6 +1958,29 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam,
             if (wparam == VK_INSERT && shift) {
                 gui_paste(app);
                 return 0;
+            }
+
+            /* Shift+PageUp/PageDown/Home/End walk the scrollback, even while
+             * a full-screen child owns the keyboard. */
+            if (shift && !ctrl) {
+                int history = rice_term_history_lines(app->term);
+
+                if (wparam == VK_PRIOR) {
+                    gui_scroll(app, app->rows > 1 ? app->rows - 1 : 1);
+                    return 0;
+                }
+                if (wparam == VK_NEXT) {
+                    gui_scroll(app, app->rows > 1 ? -(app->rows - 1) : -1);
+                    return 0;
+                }
+                if (wparam == VK_HOME) {
+                    gui_scroll(app, history);
+                    return 0;
+                }
+                if (wparam == VK_END) {
+                    gui_scroll(app, -history);
+                    return 0;
+                }
             }
             if (wparam == VK_ESCAPE && app->sel_active && !app->raw_input) {
                 selection_clear(app);

@@ -8,6 +8,7 @@
 #include "rice/pty.h"
 
 #include <windows.h>
+#include <tlhelp32.h>
 
 #include <ctype.h>
 #include <stdarg.h>
@@ -2169,6 +2170,79 @@ static BOOL WINAPI router_ctrl_handler(DWORD type)
     return FALSE;
 }
 
+/* The shell rice was started from, as far as the process tree shows:
+ * "cmd" or "pwsh" (powershell.exe counts as pwsh). NULL when it is
+ * something else, and then the exit hint names both. */
+static const char *parent_shell(void)
+{
+    PROCESSENTRY32 entry;
+    HANDLE snap;
+    DWORD self = GetCurrentProcessId();
+    DWORD parent = 0;
+    const char *shell = NULL;
+    char name[64];
+
+    snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE)
+        return NULL;
+    name[0] = 0;
+    ZeroMemory(&entry, sizeof(entry));
+    entry.dwSize = sizeof(entry);
+    if (Process32First(snap, &entry)) {
+        do {
+            if (entry.th32ProcessID == self) {
+                parent = entry.th32ParentProcessID;
+                break;
+            }
+        } while (Process32Next(snap, &entry));
+    }
+    if (parent) {
+        ZeroMemory(&entry, sizeof(entry));
+        entry.dwSize = sizeof(entry);
+        if (Process32First(snap, &entry)) {
+            do {
+                if (entry.th32ProcessID == parent) {
+                    strncpy(name, entry.szExeFile, sizeof(name) - 1);
+                    name[sizeof(name) - 1] = 0;
+                    break;
+                }
+            } while (Process32Next(snap, &entry));
+        }
+    }
+    CloseHandle(snap);
+    if (_stricmp(name, "cmd.exe") == 0)
+        shell = "cmd";
+    else if (_stricmp(name, "pwsh.exe") == 0 ||
+             _stricmp(name, "powershell.exe") == 0)
+        shell = "pwsh";
+    return shell;
+}
+
+/* A child process cannot change its parent's directory: after `cd` inside
+ * rice and `exit`, the calling shell is still where it was. Hand the user
+ * the line that gets them to rice's last directory instead. Silent when
+ * the directory never moved or the shell cannot be told. */
+static void print_exit_hint(sink *out, const wchar_t *start)
+{
+    wchar_t now[1024];
+    char utf8[4096];
+    const char *shell;
+
+    if (!start[0] || !GetCurrentDirectoryW(RICE_ARRAY_LEN(now), now))
+        return;
+    if (_wcsicmp(now, start) == 0)
+        return;
+    if (!utf8_from_wide_buf(now, utf8, sizeof(utf8)))
+        return;
+    shell = parent_shell();
+    sink_printf(out, "\x1b[2mrice: left in %s\x1b[0m\r\n", utf8);
+    if (!shell || strcmp(shell, "cmd") == 0)
+        sink_printf(out, "\x1b[2m  cd /d \"%s\"\x1b[0m\r\n", utf8);
+    if (!shell || strcmp(shell, "pwsh") == 0)
+        sink_printf(out, "\x1b[2m  Set-Location -LiteralPath \"%s\"\x1b[0m\r\n",
+                    utf8);
+}
+
 int rice_router_exec(rice_console *console, const char *line)
 {
     sink out = { console, NULL, 0, false };
@@ -2194,7 +2268,10 @@ int rice_router_run(rice_console *console)
 {
     sink out = { console, NULL, 0, true };
     char line[4096];
+    wchar_t start_cwd[1024];
 
+    if (!GetCurrentDirectoryW(RICE_ARRAY_LEN(start_cwd), start_cwd))
+        start_cwd[0] = 0;
     SetConsoleCtrlHandler(router_ctrl_handler, TRUE);
     sink_printf(&out, "\x1b[2mrice %s \xc2\xb7 cmd + pwsh \xc2\xb7 exit to leave\x1b[0m\r\n",
                 RICE_VERSION_STRING);
@@ -2225,5 +2302,6 @@ int rice_router_run(rice_console *console)
     SetConsoleCtrlHandler(router_ctrl_handler, FALSE);
     session_close();
     sink_write(&out, "\r\n");
+    print_exit_hint(&out, start_cwd);
     return 0;
 }

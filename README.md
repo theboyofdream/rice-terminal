@@ -66,6 +66,13 @@ rice -s cmd                 # pin cmd
 rice -c "dir"               # one command in the pinned shell
 ```
 
+The router prompt has its own line editor: arrows (Ctrl+Left/Right by word),
+Home/End, Delete, Ctrl+A/E/U/K/W, Ctrl+C to cancel the line, and Tab completes
+file and directory paths relative to the working directory. A unique match is
+inserted (directories get a trailing `\`), several matches first extend to
+their longest common prefix, and a second Tab with no typing in between lists
+the candidates. `-x` keeps the host terminal's own line editing.
+
 Window:
 
 ```sh

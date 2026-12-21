@@ -2847,22 +2847,34 @@ static BOOL WINAPI router_ctrl_handler(DWORD type)
     return FALSE;
 }
 
-/* The shell rice was started from, as far as the process tree shows:
- * "cmd" or "pwsh" (powershell.exe counts as pwsh). NULL when it is
- * something else, and then the exit hint names both. */
-static const char *parent_shell(void)
+/* "cmd" or "pwsh" (powershell.exe counts as pwsh) for a shell path, NULL
+ * for anything else. */
+static const char *shell_name(const wchar_t *exe)
+{
+    const wchar_t *base = wcsrchr(exe, L'\\');
+
+    base = base ? base + 1 : exe;
+    if (_wcsicmp(base, L"cmd.exe") == 0)
+        return "cmd";
+    if (_wcsicmp(base, L"pwsh.exe") == 0 ||
+        _wcsicmp(base, L"powershell.exe") == 0)
+        return "pwsh";
+    return NULL;
+}
+
+/* Full path of the shell rice was started from, or empty when the parent
+ * is not a shell rice knows (a launcher, make, an IDE task...). */
+static void parent_shell_path(wchar_t *exe, size_t cap)
 {
     PROCESSENTRY32 entry;
     HANDLE snap;
     DWORD self = GetCurrentProcessId();
     DWORD parent = 0;
-    const char *shell = NULL;
-    char name[64];
 
+    exe[0] = 0;
     snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE)
-        return NULL;
-    name[0] = 0;
+        return;
     ZeroMemory(&entry, sizeof(entry));
     entry.dwSize = sizeof(entry);
     if (Process32First(snap, &entry)) {
@@ -2873,35 +2885,61 @@ static const char *parent_shell(void)
             }
         } while (Process32Next(snap, &entry));
     }
+    CloseHandle(snap);
     if (parent) {
-        ZeroMemory(&entry, sizeof(entry));
-        entry.dwSize = sizeof(entry);
-        if (Process32First(snap, &entry)) {
-            do {
-                if (entry.th32ProcessID == parent) {
-                    strncpy(name, entry.szExeFile, sizeof(name) - 1);
-                    name[sizeof(name) - 1] = 0;
-                    break;
-                }
-            } while (Process32Next(snap, &entry));
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                     parent);
+
+        if (process) {
+            DWORD size = (DWORD)cap;
+
+            if (!QueryFullProcessImageNameW(process, 0, exe, &size))
+                exe[0] = 0;
+            CloseHandle(process);
         }
     }
-    CloseHandle(snap);
-    if (_stricmp(name, "cmd.exe") == 0)
-        shell = "cmd";
-    else if (_stricmp(name, "pwsh.exe") == 0 ||
-             _stricmp(name, "powershell.exe") == 0)
-        shell = "pwsh";
-    return shell;
+    if (exe[0] && !shell_name(exe))
+        exe[0] = 0;
 }
 
 /* A child process cannot change its parent's directory: after `cd` inside
- * rice and `exit`, the calling shell is still where it was. Hand the user
- * the line that gets them to rice's last directory instead. Silent when
- * the directory never moved or the shell cannot be told. */
+ * rice and `exit`, the calling shell is still where it was. Start that shell
+ * again in rice's last directory and wait for it, so the user lands where
+ * they left off. False when the shell cannot be told or started; the caller
+ * then prints the line to apply instead. */
+static bool reopen_parent_shell(rice_console *console, const wchar_t *cwd)
+{
+    wchar_t exe[1024];
+    wchar_t command[1200];
+    STARTUPINFOW startup;
+    PROCESS_INFORMATION process;
+
+    parent_shell_path(exe, RICE_ARRAY_LEN(exe));
+    if (!exe[0])
+        return false;
+    _snwprintf(command, RICE_ARRAY_LEN(command), L"\"%s\"", exe);
+    command[RICE_ARRAY_LEN(command) - 1] = 0;
+
+    rice_console_suspend(console);
+    ZeroMemory(&startup, sizeof(startup));
+    startup.cb = sizeof(startup);
+    if (!CreateProcessW(exe, command, NULL, NULL, TRUE, 0, NULL, cwd,
+                        &startup, &process)) {
+        rice_console_resume(console);
+        return false;
+    }
+    CloseHandle(process.hThread);
+    WaitForSingleObject(process.hProcess, INFINITE);
+    CloseHandle(process.hProcess);
+    rice_console_resume(console);
+    return true;
+}
+
+/* Fallback when no shell can be restarted: the user applies the line. */
 static void print_exit_hint(sink *out, const wchar_t *start)
 {
     wchar_t now[1024];
+    wchar_t exe[1024];
     char utf8[4096];
     const char *shell;
 
@@ -2911,7 +2949,8 @@ static void print_exit_hint(sink *out, const wchar_t *start)
         return;
     if (!utf8_from_wide_buf(now, utf8, sizeof(utf8)))
         return;
-    shell = parent_shell();
+    parent_shell_path(exe, RICE_ARRAY_LEN(exe));
+    shell = exe[0] ? shell_name(exe) : NULL;
     sink_printf(out, "\x1b[2mrice: left in %s\x1b[0m\r\n", utf8);
     if (!shell || strcmp(shell, "cmd") == 0)
         sink_printf(out, "\x1b[2m  cd /d \"%s\"\x1b[0m\r\n", utf8);
@@ -2977,9 +3016,19 @@ int rice_router_run(rice_console *console)
         }
     }
 
-    SetConsoleCtrlHandler(router_ctrl_handler, FALSE);
     session_close();
     sink_write(&out, "\r\n");
-    print_exit_hint(&out, start_cwd);
+    {
+        wchar_t now[1024];
+        bool moved = start_cwd[0] &&
+                     GetCurrentDirectoryW(RICE_ARRAY_LEN(now), now) &&
+                     _wcsicmp(now, start_cwd) != 0;
+
+        /* The shell started below stays attached to this console until the
+         * user leaves it, so rice keeps ignoring Ctrl+C during that time. */
+        if (!moved || !reopen_parent_shell(console, now))
+            print_exit_hint(&out, start_cwd);
+    }
+    SetConsoleCtrlHandler(router_ctrl_handler, FALSE);
     return 0;
 }

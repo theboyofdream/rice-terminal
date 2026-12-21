@@ -73,6 +73,11 @@ inserted (directories get a trailing `\`), several matches first extend to
 their longest common prefix, and a second Tab with no typing in between lists
 the candidates. `-x` keeps the host terminal's own line editing.
 
+On exit, if `cd` moved the working directory, rice starts your shell again
+in that directory (cmd or PowerShell, told from the process tree) and waits
+for it, so you land where you left off. When the parent is not a known shell
+it prints the line to apply instead.
+
 Window:
 
 ```sh

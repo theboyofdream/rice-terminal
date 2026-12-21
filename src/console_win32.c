@@ -208,7 +208,8 @@ rice_console *rice_console_open(rice_console_mode mode, bool interactive)
 
     if (mode == RICE_CONSOLE_LINE) {
         DWORD line_mode = ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT |
-                          ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS;
+                          ENABLE_PROCESSED_INPUT | ENABLE_INSERT_MODE |
+                          ENABLE_EXTENDED_FLAGS;
         DWORD raw_in = in_mode & ~(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT |
                                    ENABLE_PROCESSED_INPUT | ENABLE_MOUSE_INPUT |
                                    ENABLE_INSERT_MODE | ENABLE_QUICK_EDIT_MODE);

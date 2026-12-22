@@ -296,6 +296,22 @@ static bool start_menu_dir(wchar_t *out, size_t cap)
 /* files                                                             */
 /* ---------------------------------------------------------------- */
 
+/* Another name for the same binary: a hard link, or a copy when the file
+ * system refuses one. Recreated on every install so an update reaches all
+ * names. */
+static bool alias_binary(const wchar_t *bin, const wchar_t *name)
+{
+    wchar_t target[1024];
+    wchar_t link[1024];
+
+    join(target, RICE_ARRAY_LEN(target), bin, L"rice.exe");
+    join(link, RICE_ARRAY_LEN(link), bin, name);
+    DeleteFileW(link);
+    if (CreateHardLinkW(link, target, NULL))
+        return true;
+    return CopyFileW(target, link, FALSE) != 0;
+}
+
 static bool remove_tree(const wchar_t *path)
 {
     WIN32_FIND_DATAW data;
@@ -418,6 +434,13 @@ int rice_install(const char *dir, bool no_path)
             ok = false;
     }
 
+    /* Short names for the same terminal. `cmd` is deliberately not one:
+     * a cmd.exe in this directory would shadow or recurse into the real
+     * command shell (rice's router runs cmd itself). */
+    if (!alias_binary(bin, L"rt.exe") ||
+        !alias_binary(bin, L"rice-terminal.exe"))
+        ok = false;
+
     if (!no_path && !path_add(bin)) {
         fprintf(stderr, "rice: cannot update the user PATH\n");
         ok = false;
@@ -503,6 +526,7 @@ int rice_install(const char *dir, bool no_path)
             printf("  %-10s added to the user PATH; open a new terminal\n",
                    "path");
         printf("  %-10s Start menu: search for rice\n", "shortcut");
+        printf("  %-10s rice, rt, rice-terminal\n", "commands");
     } else {
         fprintf(stderr, "rice: install finished with errors\n");
         code = 1;
@@ -564,12 +588,29 @@ int rice_uninstall(bool purge)
     GetModuleFileNameW(NULL, self, RICE_ARRAY_LEN(self));
     if (_wcsnicmp(self, bin, wcslen(bin)) == 0 &&
         self[wcslen(bin)] == L'\\') {
-        /* Uninstalling from the installed copy: clean the rest now, let a
-         * detached cmd remove the running exe and the directory. */
-        wchar_t gui[1024];
+        /* Uninstalling from the installed copy: every other name goes now,
+         * a detached cmd removes the running exe and the directory. */
+        WIN32_FIND_DATAW data;
+        wchar_t pattern[1024];
+        HANDLE find;
 
-        join(gui, RICE_ARRAY_LEN(gui), bin, L"rice-gui.exe");
-        DeleteFileW(gui);
+        join(pattern, RICE_ARRAY_LEN(pattern), bin, L"*");
+        find = FindFirstFileW(pattern, &data);
+        if (find != INVALID_HANDLE_VALUE) {
+            do {
+                wchar_t child[1024];
+
+                if (wcscmp(data.cFileName, L".") == 0 ||
+                    wcscmp(data.cFileName, L"..") == 0)
+                    continue;
+                if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                    continue;
+                join(child, RICE_ARRAY_LEN(child), bin, data.cFileName);
+                if (_wcsicmp(child, self) != 0)
+                    DeleteFileW(child);
+            } while (FindNextFileW(find, &data));
+            FindClose(find);
+        }
         remove_self_later(self);
     } else {
         remove_tree(bin);

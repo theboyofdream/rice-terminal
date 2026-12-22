@@ -13,6 +13,12 @@ Everything lives under one root, `%LOCALAPPDATA%\rice` by default:
 | cache      | `%LOCALAPPDATA%\rice\cache`     |
 | config     | `%LOCALAPPDATA%\rice\config`    |
 
+In `bin` the same binary answers to three names: `rice.exe`, `rt.exe` and
+`rice-terminal.exe` (hard links, copied when the file system refuses a
+link; recreated on every install so updates reach all names). There is
+deliberately no `cmd.exe` alias: it would shadow or recurse into the real
+command shell, which rice's router runs itself.
+
 `rice install --dir PATH` overrides the root (tests, portable copies). The
 root is created recursively; existing files are kept.
 

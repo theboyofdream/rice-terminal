@@ -34,7 +34,7 @@ CONSOLE_SRC := src/console_win32.c src/install_win32.c src/main.c \
 GUI_SRC     := src/console_win32.c src/gui_win32.c src/pty_win32.c \
                src/router_win32.c src/term.c
 
-.PHONY: all run gui size clean
+.PHONY: all run gui size check clean
 
 all: $(BIN) $(GUI)
 
@@ -67,6 +67,15 @@ ifeq ($(OS),Windows_NT)
 else
 	@sz=$$(stat -c%s $(BIN)); echo "$$sz bytes / $(SIZE_LIMIT) budget"; \
 	 test $$sz -le $(SIZE_LIMIT) || { echo "binary exceeds size budget"; exit 1; }
+endif
+
+# Builds to a scratch directory (a running rice locks build/), checks the
+# size budget and runs the line editor harness.
+check:
+ifeq ($(OS),Windows_NT)
+	@powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1 -Budget $(SIZE_LIMIT)
+else
+	@echo "check needs PowerShell (Windows)" && exit 1
 endif
 
 clean:

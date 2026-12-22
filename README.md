@@ -51,6 +51,7 @@ make            # build/rice.exe and build/rice-gui.exe
 make run        # build and start the router in this terminal
 make gui        # build and start the window
 make size       # report both binaries against the 1 MiB budget
+make check      # syntax check, scratch build, size gate and editor tests
 make clean
 ```
 

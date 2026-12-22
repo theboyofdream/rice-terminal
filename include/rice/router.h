@@ -39,8 +39,9 @@ struct rice_router_io {
     void (*child)(void *user, void *job);
 };
 
-/* Interactive loop. console may be NULL only for rice_router_exec(). */
-int rice_router_run(rice_console *console);
+/* Interactive loop. console may be NULL only for rice_router_exec().
+ * `banner` prints the version line before the first prompt. */
+int rice_router_run(rice_console *console, bool banner);
 
 /* Runs a single auto-detected command (used by -x). Returns its exit code. */
 int rice_router_exec(rice_console *console, const char *line);

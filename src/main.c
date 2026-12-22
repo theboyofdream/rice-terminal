@@ -113,6 +113,7 @@ static void usage(FILE *stream, const char *program)
             "  -x, --exec CMD      auto-route one command (cmd or pwsh) and exit\n"
             "  -s, --shell PATH    pin one shell instead of routing\n"
             "  -c, --command CMD   run CMD in the pinned shell and exit\n"
+            "      --banner        show the version banner at the router prompt\n"
             "  -h, --help          show this help\n"
             "  -v, --version       show version\n"
             "\n"
@@ -143,6 +144,7 @@ int main(int argc, char **argv)
     bool do_uninstall = false;
     bool purge = false;
     bool no_path = false;
+    bool banner = false;
     char **args;
     int arg_count;
     int i;
@@ -225,6 +227,10 @@ int main(int argc, char **argv)
             no_path = true;
             continue;
         }
+        if (strcmp(arg, "--banner") == 0) {
+            banner = true;
+            continue;
+        }
         fprintf(stderr, "rice: unknown option '%s'\n\n", arg);
         usage(stderr, args[0]);
         return 2;
@@ -253,7 +259,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "rice: not running in a console; use -x or -c\n");
             return 1;
         }
-        code = rice_router_run(console);
+        code = rice_router_run(console, banner);
         rice_console_close(console);
         return code;
     }

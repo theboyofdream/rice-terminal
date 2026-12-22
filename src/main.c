@@ -5,6 +5,7 @@
  */
 
 #include "rice/console.h"
+#include "rice/install.h"
 #include "rice/pty.h"
 #include "rice/rice.h"
 #include "rice/router.h"
@@ -115,6 +116,12 @@ static void usage(FILE *stream, const char *program)
             "  -h, --help          show this help\n"
             "  -v, --version       show version\n"
             "\n"
+            "commands:\n"
+            "  install [--no-path] [--dir PATH]\n"
+            "                      install for this user under %%LOCALAPPDATA%%\n"
+            "  setup               alias for install\n"
+            "  uninstall [--purge] remove it again (--purge drops cache too)\n"
+            "\n"
             "with no options, rice starts a router prompt: cmd syntax runs in\n"
             "cmd.exe, PowerShell cmdlets run in pwsh. `exit` leaves the router.\n"
             "\n"
@@ -131,6 +138,11 @@ int main(int argc, char **argv)
     const char *shell = NULL;
     const char *command = NULL;
     const char *exec_line = NULL;
+    const char *install_dir = NULL;
+    bool do_install = false;
+    bool do_uninstall = false;
+    bool purge = false;
+    bool no_path = false;
     char **args;
     int arg_count;
     int i;
@@ -185,10 +197,43 @@ int main(int argc, char **argv)
             exec_line = arg + 7;
             continue;
         }
+        if (strcmp(arg, "install") == 0 || strcmp(arg, "setup") == 0) {
+            do_install = true;
+            continue;
+        }
+        if (strcmp(arg, "uninstall") == 0) {
+            do_uninstall = true;
+            continue;
+        }
+        if (strcmp(arg, "--dir") == 0) {
+            if (++i >= arg_count) {
+                fprintf(stderr, "rice: %s needs a value\n", arg);
+                return 2;
+            }
+            install_dir = args[i];
+            continue;
+        }
+        if (strncmp(arg, "--dir=", 6) == 0) {
+            install_dir = arg + 6;
+            continue;
+        }
+        if (strcmp(arg, "--purge") == 0) {
+            purge = true;
+            continue;
+        }
+        if (strcmp(arg, "--no-path") == 0) {
+            no_path = true;
+            continue;
+        }
         fprintf(stderr, "rice: unknown option '%s'\n\n", arg);
         usage(stderr, args[0]);
         return 2;
     }
+
+    if (do_install)
+        return rice_install(install_dir, no_path);
+    if (do_uninstall)
+        return rice_uninstall(purge);
 
     if (exec_line) {
         rice_console *console = rice_console_open(RICE_CONSOLE_LINE, false);

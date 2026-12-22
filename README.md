@@ -54,6 +54,20 @@ make size       # report both binaries against the 1 MiB budget
 make clean
 ```
 
+## Install
+
+```sh
+rice install            # per-user install, no admin rights
+rice uninstall          # remove it again (--purge also drops cache/config)
+```
+
+`install` (alias `setup`) copies the binaries to `%LOCALAPPDATA%\rice\bin`,
+adds that directory to your user `PATH`, creates Start menu shortcuts (so
+"rice" is searchable), and registers an uninstall entry. Cache and config
+live next to it under `%LOCALAPPDATA%\rice`. Open a new terminal afterwards
+to pick up the PATH. See [docs/install-plan.md](docs/install-plan.md) for the
+layout and registry footprint.
+
 ## Usage
 
 Console front end:

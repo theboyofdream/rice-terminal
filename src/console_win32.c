@@ -24,10 +24,23 @@ struct rice_console {
     UINT in_codepage;
     rice_console_mode mode;
 
+    /* Optional journal tee (see console.h). */
+    rice_console_journal_fn journal;
+    void *journal_user;
+
     /* Incremental UTF-8 -> UTF-16 state, so split codepoints survive. */
     uint32_t codepoint;
     int remaining;
 };
+
+void rice_console_set_journal(rice_console *console,
+                              rice_console_journal_fn fn, void *user)
+{
+    if (!console)
+        return;
+    console->journal = fn;
+    console->journal_user = user;
+}
 
 static void write_wide(rice_console *console, const wchar_t *text, size_t len)
 {
@@ -45,6 +58,9 @@ void rice_console_write(rice_console *console, const char *data, size_t len)
 
     if (!console)
         return;
+
+    if (console->journal)
+        console->journal(console->journal_user, false, data, len);
 
     /* Under ConPTY (and when stdout is redirected) the output handle is a
      * pipe: it already speaks UTF-8, so write the bytes through. */
@@ -322,6 +338,8 @@ int rice_console_read(rice_console *console, char *buf, size_t cap, int timeout_
         return 0;
     if (!ReadFile(console->in, buf, (DWORD)cap, &got, NULL))
         return -1;
+    if (got && console->journal)
+        console->journal(console->journal_user, true, buf, got);
     return (int)got;
 }
 

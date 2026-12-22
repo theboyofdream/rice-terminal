@@ -17,6 +17,13 @@ typedef enum {
 
 typedef struct rice_console rice_console;
 
+/* Optional tee of everything that crosses the terminal: output as written
+ * (UTF-8) and input as read. Used by the session journal. */
+typedef void (*rice_console_journal_fn)(void *user, bool input,
+                                        const char *data, size_t len);
+void rice_console_set_journal(rice_console *console,
+                              rice_console_journal_fn fn, void *user);
+
 /* NULL when stdin/stdout are not a terminal. interactive mode may adopt
  * CONIN$/CONOUT$ for ConPTY sessions; batch mode (-x/-c) only runs when the
  * standard handles are already consoles, so redirection keeps working. */

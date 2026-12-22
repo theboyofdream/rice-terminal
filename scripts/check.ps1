@@ -21,7 +21,8 @@ $cflags = @('-std=c11', '-Os', '-flto', '-ffunction-sections',
 $ldflags = @('-fuse-ld=lld', '-Wl,--gc-sections', '-s')
 
 $console = @('src/console_win32.c', 'src/install_win32.c', 'src/main.c',
-             'src/pty_win32.c', 'src/router_win32.c')
+             'src/pty_win32.c', 'src/router_win32.c', 'src/session_cli_win32.c',
+             'src/session_win32.c')
 $gui = @('src/console_win32.c', 'src/gui_win32.c', 'src/pty_win32.c',
          'src/router_win32.c', 'src/term.c')
 
@@ -63,6 +64,18 @@ Invoke-Clang (@($target, '-std=c11', '-Os', '-ffunction-sections',
 & "$scratch\line_editor_test.exe"
 if ($LASTEXITCODE -ne 0) {
     throw "line editor harness failed (exit $LASTEXITCODE)"
+}
+
+Write-Host '== session harness' -ForegroundColor Cyan
+Invoke-Clang (@($target, '-std=c11', '-Os', '-ffunction-sections',
+                '-fdata-sections', '-Iinclude', '-Isrc',
+                'tests/session_test.c', 'src/session_win32.c', '-o',
+                "$scratch\session_test.exe", '-fuse-ld=lld',
+                '-Wl,--gc-sections', '-lshell32', '-lole32', '-ladvapi32',
+                '-luuid'))
+& "$scratch\session_test.exe"
+if ($LASTEXITCODE -ne 0) {
+    throw "session harness failed (exit $LASTEXITCODE)"
 }
 
 Write-Host '== ok' -ForegroundColor Green

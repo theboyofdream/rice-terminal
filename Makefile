@@ -30,7 +30,8 @@ endif
 
 HEADERS     := $(wildcard include/rice/*.h)
 CONSOLE_SRC := src/console_win32.c src/install_win32.c src/main.c \
-               src/pty_win32.c src/router_win32.c
+               src/pty_win32.c src/router_win32.c src/session_cli_win32.c \
+               src/session_win32.c
 GUI_SRC     := src/console_win32.c src/gui_win32.c src/pty_win32.c \
                src/router_win32.c src/term.c
 

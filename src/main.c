@@ -9,6 +9,7 @@
 #include "rice/pty.h"
 #include "rice/rice.h"
 #include "rice/router.h"
+#include "rice/session.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -25,6 +26,7 @@
 typedef struct {
     rice_console *console;
     rice_pty *pty;
+    rice_session *session;
     atomic_int exited;
 } app;
 
@@ -97,9 +99,64 @@ static void on_output(void *user, const char *data, size_t len)
     if (ctx->console)
         rice_console_write(ctx->console, data, len);
     else {
+        if (ctx->session)
+            rice_session_event(ctx->session, RICE_EVENT_OUTPUT, data, len);
         fwrite(data, 1, len, stdout);
         fflush(stdout);
     }
+}
+
+/* Console input/output is journaled at the console boundary; the PTY output
+ * path journals directly when there is no console (redirected -c). */
+static void journal_console(void *user, bool input, const char *data, size_t len)
+{
+    rice_session_event((rice_session *)user,
+                       input ? RICE_EVENT_INPUT : RICE_EVENT_OUTPUT, data, len);
+}
+
+/* Router output for -x when there is no console to tee at. */
+static void journal_stdout(void *user, const char *data, size_t len)
+{
+    rice_session *session = user;
+
+    if (session)
+        rice_session_event(session, RICE_EVENT_OUTPUT, data, len);
+    fwrite(data, 1, len, stdout);
+    fflush(stdout);
+}
+
+static rice_session *start_session(rice_session_type type, const char *name,
+                                   const char *command, const char *shell,
+                                   bool enabled)
+{
+    rice_session_options options;
+    rice_session *session = NULL;
+
+    if (!enabled)
+        return NULL;
+    memset(&options, 0, sizeof(options));
+    options.type = type;
+    options.name = name;
+    options.command = command;
+    options.shell = shell;
+    options.journal = true;
+    if (rice_session_create(&session, &options) != RICE_SESSION_OK) {
+        fprintf(stderr, "rice: could not start a session record\n");
+        return NULL;
+    }
+    return session;
+}
+
+static void attach_session(rice_session *session, rice_console *console)
+{
+    if (session && console)
+        rice_console_set_journal(console, journal_console, session);
+}
+
+static void finish_session(rice_session *session, int code, const char *reason)
+{
+    if (session)
+        rice_session_close(session, code, reason);
 }
 
 static void usage(FILE *stream, const char *program)
@@ -113,11 +170,14 @@ static void usage(FILE *stream, const char *program)
             "  -x, --exec CMD      auto-route one command (cmd or pwsh) and exit\n"
             "  -s, --shell PATH    pin one shell instead of routing\n"
             "  -c, --command CMD   run CMD in the pinned shell and exit\n"
+            "  -n, --name NAME     label the session record\n"
+            "      --no-session    do not create a session record\n"
             "      --banner        show the version banner at the router prompt\n"
             "  -h, --help          show this help\n"
             "  -v, --version       show version\n"
             "\n"
             "commands:\n"
+            "  sessions [command]  list and manage recorded sessions\n"
             "  install [--no-path] [--dir PATH]\n"
             "                      install for this user under %%LOCALAPPDATA%%\n"
             "  setup               alias for install\n"
@@ -140,11 +200,13 @@ int main(int argc, char **argv)
     const char *command = NULL;
     const char *exec_line = NULL;
     const char *install_dir = NULL;
+    const char *session_name = NULL;
     bool do_install = false;
     bool do_uninstall = false;
     bool purge = false;
     bool no_path = false;
     bool banner = false;
+    bool no_session = false;
     char **args;
     int arg_count;
     int i;
@@ -199,6 +261,24 @@ int main(int argc, char **argv)
             exec_line = arg + 7;
             continue;
         }
+        if (strcmp(arg, "-n") == 0 || strcmp(arg, "--name") == 0) {
+            if (++i >= arg_count) {
+                fprintf(stderr, "rice: %s needs a value\n", arg);
+                return 2;
+            }
+            session_name = args[i];
+            continue;
+        }
+        if (strncmp(arg, "--name=", 7) == 0) {
+            session_name = arg + 7;
+            continue;
+        }
+        if (strcmp(arg, "--no-session") == 0) {
+            no_session = true;
+            continue;
+        }
+        if (strcmp(arg, "sessions") == 0 || strcmp(arg, "session") == 0)
+            return rice_session_cli(arg_count - i - 1, args + i + 1);
         if (strcmp(arg, "install") == 0 || strcmp(arg, "setup") == 0) {
             do_install = true;
             continue;
@@ -243,9 +323,24 @@ int main(int argc, char **argv)
 
     if (exec_line) {
         rice_console *console = rice_console_open(RICE_CONSOLE_LINE, false);
-        int code = rice_router_exec(console, exec_line);
+        rice_session *session = start_session(RICE_SESSION_DISPOSABLE,
+                                              session_name, exec_line, NULL,
+                                              !no_session);
+        int code;
 
+        attach_session(session, console);
+        if (console) {
+            code = rice_router_exec(console, exec_line);
+        } else {
+            rice_router_io io;
+
+            memset(&io, 0, sizeof(io));
+            io.user = session;
+            io.write = journal_stdout;
+            code = rice_router_exec_io(exec_line, &io, false);
+        }
         rice_console_close(console);
+        finish_session(session, code, "normal");
         return code;
     }
 
@@ -253,19 +348,25 @@ int main(int argc, char **argv)
         /* The router runs its own raw-mode line editor (editing, echo and
          * Tab completion); the host line editor cannot be intercepted. */
         rice_console *console = rice_console_open(RICE_CONSOLE_RAW, true);
+        rice_session *session;
         int code;
 
         if (!console) {
             fprintf(stderr, "rice: not running in a console; use -x or -c\n");
             return 1;
         }
+        session = start_session(RICE_SESSION_INTERACTIVE, session_name,
+                                "interactive", NULL, !no_session);
+        attach_session(session, console);
         code = rice_router_run(console, banner);
         rice_console_close(console);
+        finish_session(session, code, "normal");
         return code;
     }
 
     {
         rice_console *console = rice_console_open(RICE_CONSOLE_RAW, command == NULL);
+        rice_session *session;
         app ctx;
         rice_pty_options options;
         int cols = 120, rows = 30;
@@ -278,8 +379,16 @@ int main(int argc, char **argv)
             return 1;
         }
 
+        session = start_session(command ? RICE_SESSION_DISPOSABLE
+                                        : RICE_SESSION_INTERACTIVE,
+                                session_name,
+                                command ? command : "interactive", shell,
+                                !no_session);
+        attach_session(session, console);
+
         memset(&ctx, 0, sizeof(ctx));
         ctx.console = console;
+        ctx.session = session;
         atomic_init(&ctx.exited, 0);
 
         memset(&options, 0, sizeof(options));
@@ -294,6 +403,7 @@ int main(int argc, char **argv)
         if (!ctx.pty) {
             fprintf(stderr, "rice: failed to start %s\n", shell ? shell : "the shell");
             rice_console_close(console);
+            finish_session(session, 1, "error");
             return 1;
         }
 
@@ -335,6 +445,7 @@ int main(int argc, char **argv)
 
         rice_pty_free(ctx.pty);
         rice_console_close(console);
+        finish_session(session, exit_code, "normal");
         return exit_code;
     }
 }

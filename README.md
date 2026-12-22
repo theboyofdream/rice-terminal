@@ -81,6 +81,8 @@ rice -x "Get-ChildItem"     # route one command and exit
 rice -s pwsh                # pin PowerShell for the whole session
 rice -s cmd                 # pin cmd
 rice -c "dir"               # one command in the pinned shell
+rice -n "build server"      # label the recorded session
+rice --no-session           # run without recording anything
 ```
 
 The router prompt has its own line editor: arrows (Ctrl+Left/Right by word),
@@ -166,6 +168,48 @@ Builtins handled by rice itself:
   environment variable for the rest of the session.
 - `cls`, `clear` — clear the screen.
 - `exit`, `quit` — leave rice (in the window, close it).
+
+## Sessions
+
+Every console run is recorded as a session under
+`%LOCALAPPDATA%\rice\sessions\<id>` unless you pass `--no-session`. A session
+has an append-only journal (input, output, lifecycle), an atomically replaced
+metadata snapshot and an exclusive OS lock held by the rice process that owns
+it. Crashed sessions are recovered lazily: the next writer discards only an
+incomplete trailing record, marks the orphaned run as exited and keeps the
+history. Disposable runs (`-x`, `-c`) close when they finish; interactive
+ones stay readable. (The GUI front end will record its own sessions when tabs
+arrive; for now this is the console build.)
+
+```sh
+rice sessions                  # list (also: --json, --state, --type)
+rice sessions show 01J8        # metadata; unique id prefix or @name
+rice sessions preview 01J8     # replay the recorded output
+rice sessions preview 01J8 --text --follow
+rice sessions rename 01J8 "api server"
+rice sessions delete 01J8
+rice sessions prune --dry-run  # retention / size limits
+```
+
+`preview` replays the journal through the terminal: `--raw` includes input,
+`--text` strips ANSI sequences, `--follow` keeps reading while the owner
+appends. Read-only commands never take the lock, so they work on a live
+session; `delete` and `prune` skip sessions that are in use.
+
+Limits are read from `config.ini` (`%LOCALAPPDATA%\rice\config\`) when a
+session starts:
+
+```ini
+[session]
+journal     = on          ; off records metadata and lifecycle only
+retention   = forever     ; or 7d, 12h...
+max_total   = 0           ; bytes across all sessions, 0 = unlimited
+max_session = 0           ; bytes per journal, 0 = unlimited
+```
+
+When `max_session` is reached the journal records a `TRUNCATED` marker and
+stops storing output while the session keeps running. `prune` only removes
+closed sessions, oldest first.
 
 ## Persistent PowerShell session
 

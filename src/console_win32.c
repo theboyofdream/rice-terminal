@@ -270,6 +270,20 @@ int rice_console_column(rice_console *console)
     return (int)info.dwCursorPosition.X;
 }
 
+bool rice_console_position(rice_console *console, int *col, int *row)
+{
+    CONSOLE_SCREEN_BUFFER_INFO info;
+
+    if (!console || !console->out_is_console ||
+        !GetConsoleScreenBufferInfo(console->out, &info))
+        return false;
+    if (col)
+        *col = info.dwCursorPosition.X;
+    if (row)
+        *row = info.dwCursorPosition.Y - info.srWindow.Top;
+    return true;
+}
+
 void rice_console_close(rice_console *console)
 {
     static const char reset[] = "\x1b[0m\x1b[?25h\x1b[?1049l\r\n";

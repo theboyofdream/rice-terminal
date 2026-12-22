@@ -48,6 +48,18 @@ bool rice_console_size(rice_console *console, int *cols, int *rows)
     return true;
 }
 
+static int console_row; /* row the prompt sits on, set by the tests */
+
+bool rice_console_position(rice_console *console, int *col, int *row)
+{
+    (void)console;
+    if (col)
+        *col = 0;
+    if (row)
+        *row = console_row;
+    return true;
+}
+
 static char captured[1 << 20];
 static size_t captured_len;
 
@@ -58,6 +70,7 @@ void rice_console_write(rice_console *console, const char *data, size_t len)
     if (captured_len + len < sizeof(captured)) {
         memcpy(captured + captured_len, data, len);
         captured_len += len;
+        captured[captured_len] = 0;
     }
 }
 
@@ -252,6 +265,7 @@ static int read_one(const char *input, size_t chunk, char *line, size_t cap)
     timeout_at = (size_t)-1;
     chunk_limit = chunk;
     captured_len = 0;
+    captured[0] = 0;
     stash_len = 0;
     swallow_lf = false;
     memset(line, 0, cap);
@@ -343,6 +357,70 @@ static void fixture(void)
     CreateDirectoryW(p, NULL);
     wcscat(p, L"\\src");
     CreateDirectoryW(p, NULL);
+
+    wcscpy(p, root);
+    wcscat(p, L"\\menu");
+    CreateDirectoryW(p, NULL);
+    wcscat(p, L"\\alpha");
+    CreateDirectoryW(p, NULL);
+    wcscpy(p, root);
+    wcscat(p, L"\\menu\\beta");
+    CreateDirectoryW(p, NULL);
+
+    wcscpy(p, root);
+    wcscat(p, L"\\many");
+    CreateDirectoryW(p, NULL);
+    {
+        int k;
+
+        for (k = 0; k < 10; k++) {
+            wchar_t q[MAX_PATH];
+
+            _snwprintf(q, MAX_PATH, L"%s\\d%d", p, k);
+            q[MAX_PATH - 1] = 0;
+            CreateDirectoryW(q, NULL);
+        }
+    }
+}
+
+/* How often `needle` appears after the last full clear (the last redraw). */
+static int count_after_last_clear(const char *needle)
+{
+    const char *at = strrchr(captured, 'J');
+    int count = 0;
+
+    at = at ? at + 1 : captured;
+    while ((at = strstr(at, needle)) != NULL) {
+        count++;
+        at += strlen(needle);
+    }
+    return count;
+}
+
+/* Runs one menu interaction and checks the returned line and a suffix of
+ * the working directory (NULL: do not care). One byte per read, so escape
+ * sequences and timeouts are exercised split. */
+static void menu_case(const char *name, const char *input,
+                      const char *expect_line, const wchar_t *expect_cwd)
+{
+    char line[4096];
+    wchar_t cwd[MAX_PATH];
+    int n = read_one(input, 0, line, sizeof(line));
+    bool cwd_ok = true;
+
+    GetCurrentDirectoryW(MAX_PATH, cwd);
+    if (expect_cwd) {
+        size_t want = wcslen(expect_cwd);
+        size_t have = wcslen(cwd);
+
+        cwd_ok = have >= want && _wcsicmp(cwd + have - want, expect_cwd) == 0;
+    }
+    if (n < 0 || strcmp(line, expect_line) != 0 || !cwd_ok) {
+        printf("FAIL %-44s line \"%s\" cwd %ls\n", name, line, cwd);
+        failures++;
+        return;
+    }
+    printf("ok   %-44s \"%s\"\n", name, line);
 }
 
 static void enter(const wchar_t *sub)
@@ -420,6 +498,7 @@ int main(void)
     saved_path_got = GetEnvironmentVariableW(L"PATH", saved_path,
                                              RICE_ARRAY_LEN(saved_path));
     SetEnvironmentVariableW(L"PATH", cmd_dir);
+    trie_built = false; /* the index may have been built from the real PATH */
 
     run("unique file completion", "vi LI\t\r", "vi LICENSE", 0);
     run("multi longest prefix", "vi LI\t\t\r", "vi LICENSE", 0);
@@ -661,6 +740,227 @@ int main(void)
         usage_loaded = false;
         usage_count = 0;
         usage_seq = 0;
+    }
+
+    /* implicit directory navigation */
+    {
+        dir_menu menu;
+
+        enter(L"unique");
+        dir_menu_update(&menu, L"..\\dirs\\s");
+        if (menu.count != 1 || wcscmp(menu.names[0], L"src") != 0) {
+            printf("FAIL %-44s count %d\n", "dir match relative parent",
+                   menu.count);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "dir match relative parent");
+        }
+        dir_menu_update(&menu, L"LI");
+        if (menu.count != 0) {
+            printf("FAIL %-44s count %d\n", "files are never listed",
+                   menu.count);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "files are never listed");
+        }
+        dir_menu_update(&menu, L"");
+        dir_menu_update(&menu, L"nope\\x");
+        if (menu.count != 0 || menu.open) {
+            printf("FAIL %-44s\n", "empty and invalid input list nothing");
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "empty and invalid input list nothing");
+        }
+        enter(L"");
+        dir_menu_update(&menu, L"menu\\");
+        if (menu.count != 2 || wcscmp(menu.names[0], L"alpha") != 0 ||
+            wcscmp(menu.names[1], L"beta") != 0) {
+            printf("FAIL %-44s count %d\n", "trailing separator lists", menu.count);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "trailing separator lists");
+        }
+
+        /* Enter navigates, and only Enter does */
+        enter(L"");
+        menu_case("enter navigates to match", "uni\r", "", L"unique");
+        enter(L"");
+        /* a typed path that is already a directory wins over the list */
+        menu_case("dotdot separator goes to parent", "../\r", "", L"Temp");
+        enter(L"");
+        menu_case("dotdot alone goes to parent", "..\r", "", L"Temp");
+        enter(L"");
+        menu_case("prefix still uses the selection", "menu\\b\r", "", L"beta");
+        enter(L"");
+        menu_case("down selects the next entry", "menu\\\x1b[B\r", "", L"beta");
+        enter(L"");
+        menu_case("tab completes the selection", "menu\\a\t\r", "", L"alpha");
+        enter(L"");
+        /* without Esc this would have navigated into beta */
+        menu_case("esc closes the list", "menu\\b\x1b\r", "menu\\b",
+                  L"rice-tab-harness");
+        enter(L"");
+        menu_case("known command is not navigation", "dir\r", "dir", L"rice-tab-harness");
+        enter(L"");
+        menu_case("spaces mean a command line", "cd uni\r", "cd uni", L"rice-tab-harness");
+        enter(L"unique");
+        menu_case("empty input submits nothing", "\r", "", L"unique");
+        menu_case("existing file is not a directory", "LI\r", "LI", L"unique");
+        enter(L"");
+    }
+
+    /* the directory list never draws past the window's last row, and its
+     * rows are erased when Enter navigates */
+    {
+        int drawn;
+
+        /* Menu rows of the last redraw: each starts with CRLF (the selected
+         * row is reverse video, not dim). */
+#define LAST_MENU_ROWS() drawn = count_after_last_clear("\r\n")
+
+        enter(L"");
+        console_row = 0;
+        read_one("menu\\", 0, line, sizeof(line));
+        LAST_MENU_ROWS();
+        if (drawn != 2) {
+            printf("FAIL %-44s %d rows want 2\n", "menu lists all entries",
+                   drawn);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "menu lists all entries");
+        }
+
+        console_row = 24; /* prompt on the last row: one row, then scroll */
+        read_one("menu\\", 0, line, sizeof(line));
+        LAST_MENU_ROWS();
+        if (drawn != 1) {
+            printf("FAIL %-44s %d rows want 1\n", "menu clamps at last row",
+                   drawn);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "menu clamps at last row");
+        }
+        console_row = 0;
+
+        read_one("many\\", 0, line, sizeof(line));
+        LAST_MENU_ROWS();
+        if (drawn != 8) {
+            printf("FAIL %-44s %d rows want 8\n", "menu caps at eight rows",
+                   drawn);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "menu caps at eight rows");
+        }
+
+        /* Selection moves repaint the rows in place: the 8 rows of the
+         * original draw get 8 more row writes, with no new CRLF (a full
+         * redraw would add 8) and no clear. */
+        read_one("many\\\x1b[B", 0, line, sizeof(line));
+        if (count_after_last_clear("\x1b[K") != 16 ||
+            count_after_last_clear("\r\n") != 8) {
+            printf("FAIL %-44s rows %d crlf %d\n",
+                   "selection repaints in place",
+                   count_after_last_clear("\x1b[K"),
+                   count_after_last_clear("\r\n"));
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "selection repaints in place");
+        }
+
+        /* Walking past the visible rows scrolls the window: the last drawn
+         * row is the selection, not a stale early entry. */
+        read_one("many\\\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B",
+                 0, line, sizeof(line));
+        {
+            const char *at = NULL;
+            const char *scan = captured;
+
+            while ((scan = strstr(scan, "\x1b[1B")) != NULL) {
+                at = scan + 4;
+                scan += 4;
+            }
+            if (!at || !strstr(at, "d9")) {
+                printf("FAIL %-44s last row not the selection\n",
+                       "menu scrolls with the selection");
+                failures++;
+            } else {
+                printf("ok   %-44s\n", "menu scrolls with the selection");
+            }
+        }
+
+        read_one("menu\\b\r", 0, line, sizeof(line));
+        {
+            size_t len = strlen(captured);
+
+            if (len < 5 || strcmp(captured + len - 5, "\x1b[J\r\n") != 0) {
+                printf("FAIL %-44s tail \"", "menu erased on enter");
+                fwrite(captured + (len > 30 ? len - 30 : 0), 1,
+                       len > 30 ? 30 : len, stdout);
+                printf("\"\n");
+                failures++;
+            } else {
+                printf("ok   %-44s\n", "menu erased on enter");
+            }
+        }
+        enter(L"");
+#undef LAST_MENU_ROWS
+    }
+
+    /* Esc layers: ghost first, then clear the line like cmd */
+    {
+        router_history_count = 0;
+        router_history_add("Get-Date", 8);
+        run("esc clears the line", "abc\x1b\r", "", 0);
+        run("esc clears after the ghost", "Get\x1bx\x1b\r", "", 0);
+    }
+
+    /* shell wrapper contract: the final directory is reported to a file */
+    {
+        wchar_t save[1024];
+        wchar_t tmp[MAX_PATH];
+        wchar_t file[1024];
+        wchar_t cwd[MAX_PATH];
+        char expect[4096];
+        char content[4096];
+        FILE *in;
+        DWORD got = GetEnvironmentVariableW(L"RICE_CWD_FILE", save,
+                                            RICE_ARRAY_LEN(save));
+
+        GetTempPathW(MAX_PATH, tmp);
+        _snwprintf(file, RICE_ARRAY_LEN(file), L"%srice-cwd-test.txt", tmp);
+        file[RICE_ARRAY_LEN(file) - 1] = 0;
+        DeleteFileW(file);
+        SetEnvironmentVariableW(L"RICE_CWD_FILE", file);
+        GetCurrentDirectoryW(MAX_PATH, cwd);
+        utf8_from_wide_buf(cwd, expect, sizeof(expect));
+        content[0] = 0;
+        if (!report_cwd_for_wrapper()) {
+            printf("FAIL %-44s not written\n", "wrapper cwd report");
+            failures++;
+        } else {
+            in = _wfopen(file, L"rb");
+            if (in) {
+                if (!fgets(content, sizeof(content), in))
+                    content[0] = 0;
+                fclose(in);
+            }
+            {
+                size_t len = strlen(content);
+
+                while (len && (content[len - 1] == '\n' ||
+                               content[len - 1] == '\r'))
+                    content[--len] = 0;
+            }
+            if (strcmp(content, expect) != 0) {
+                printf("FAIL %-44s got \"%s\" want \"%s\"\n",
+                       "wrapper cwd report", content, expect);
+                failures++;
+            } else {
+                printf("ok   %-44s\n", "wrapper cwd report");
+            }
+        }
+        SetEnvironmentVariableW(L"RICE_CWD_FILE", got ? save : NULL);
+        DeleteFileW(file);
     }
 
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "PASSED", failures,

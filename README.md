@@ -93,10 +93,11 @@ most recent entry that extends the line is shown after the cursor as dim
 ghost text: Right at the end of the line accepts it, Esc dismisses it. `-x`
 keeps the host terminal's own line editing.
 
-On exit, if `cd` moved the working directory, rice starts your shell again
-in that directory (cmd or PowerShell, told from the process tree) and waits
-for it, so you land where you left off. When the parent is not a known shell
-it prints the line to apply instead.
+On exit, if `cd` moved the working directory, rice prints the line that
+applies it (`cd /d` for cmd, `Set-Location` for PowerShell, told from the
+process tree); it never starts a nested shell. The installed wrappers do
+this for you: `rice.cmd` and the PowerShell `rice` function change the
+calling shell's directory after rice exits, so you land where you left off.
 
 Window:
 

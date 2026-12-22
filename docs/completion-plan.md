@@ -4,8 +4,10 @@ Status (2026-12-22): plan recorded, Phase 1 and the core of Phase 2 done.
 Landed: filesystem/directory Tab completion, executable completion from
 PATH, inline history suggestions, Up/Down history recall, persisted session
 history, in-memory trie command index, usage statistics and ranked
-candidates. Not started: behavior learning, documentation search, fuzzy
-matching, dropdown menu; SQLite storage is excluded.
+candidates, implicit directory navigation (a dropdown of matching
+directories; Enter changes into one, Tab completes it, Esc closes it).
+Not started: behavior learning, documentation search, fuzzy matching;
+SQLite storage is excluded.
 
 ## Goal
 

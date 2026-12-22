@@ -44,4 +44,8 @@ void rice_console_resume(rice_console *console);
 /* Cursor column; 0 when the cursor sits at the start of a line. */
 int rice_console_column(rice_console *console);
 
+/* Cursor position inside the visible window, 0-based. False when the
+ * console cannot be queried. */
+bool rice_console_position(rice_console *console, int *col, int *row);
+
 #endif /* RICE_CONSOLE_H */

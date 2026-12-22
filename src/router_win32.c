@@ -2017,8 +2017,9 @@ static bool is_drive_change(const char *line)
  *
  * Executed lines are also kept in a small session history, and the rest of
  * the most recent entry that extends the current line is shown after the
- * cursor as dim ghost text. Right at the end of the line accepts it, Esc
- * dismisses it, and it is only drawn when it fits on the current row.
+ * cursor as dim ghost text. Right at the end of the line accepts it, and it
+ * is only drawn when it fits on the current row. Esc closes the list, then
+ * the ghost, then clears the line, as cmd does.
  *
  * Known limits: display width counts codepoints, so wide (CJK) and combining
  * characters can misplace the cursor; the terminal size is read once per
@@ -2034,13 +2035,37 @@ typedef struct {
     unsigned long long score; /* ranking weight, filled before sorting */
 } path_match;
 
+#define RICE_MENU_MAX 64
+#define RICE_MENU_NAME 128
+/* Rows the list shows at most. Keeping it short makes the list predictable
+ * and the window barely moves when the selection walks it. */
+#define RICE_MENU_VISIBLE 8
+
+/* Implicit directory navigation: while the line is a single path token,
+ * the subdirectories matching it are listed under the prompt. The base is
+ * the part before the last separator; names keep the casing on disk. */
+typedef struct {
+    wchar_t base[1024];
+    wchar_t names[RICE_MENU_MAX][RICE_MENU_NAME];
+    int count;
+    int selected;
+    int top;  /* first visible row, for scrolling */
+    int shown; /* rows drawn by the last redraw */
+    bool open;
+    bool moved; /* Up/Down picked an entry explicitly */
+    size_t len_seen;    /* buffer state the list was computed from */
+    size_t cursor_seen;
+} dir_menu;
+
 typedef struct {
     sink *out;
+    rice_console *console;
     char *buf;
     size_t cap;
     size_t len;
     size_t cursor;
     int cols;
+    int rows;
     int prompt_cols;
     int drawn_abs; /* cursor offset in cells from the start of the prompt */
     int esc_state; /* 0 none, 1 after ESC, 2 CSI, 3 SS3 */
@@ -2054,6 +2079,7 @@ typedef struct {
     size_t suggestion_len;
     bool suggestion_dismissed;
     size_t hist_index; /* entry shown by Up/Down; count means the fresh line */
+    dir_menu menu;
 } line_editor;
 
 typedef enum {
@@ -2061,6 +2087,7 @@ typedef enum {
     EDIT_SUBMIT_CR,
     EDIT_SUBMIT_LF,
     EDIT_CANCEL,
+    EDIT_NAVIGATE, /* Enter changed the directory; reprint the prompt */
 } edit_action;
 
 static char stash[4096];
@@ -2308,6 +2335,210 @@ static void editor_update_suggestion(line_editor *ed)
     ed->suggestion_len = len;
 }
 
+/* ~ is the home directory (as in cd) and / is \ on Windows, so the same
+ * input works whichever separator habit the user has. */
+static bool expand_input(const wchar_t *input, wchar_t *out, size_t cap)
+{
+    wchar_t text[1024];
+    size_t i;
+
+    if (wcslen(input) >= RICE_ARRAY_LEN(text))
+        return false;
+    wcscpy(text, input);
+    if (text[0] == L'~') {
+        wchar_t home[1024];
+        wchar_t rest[1024];
+
+        if (!GetEnvironmentVariableW(L"USERPROFILE", home,
+                                     RICE_ARRAY_LEN(home)))
+            return false;
+        wcscpy(rest, text + 1);
+        if (wcslen(home) + wcslen(rest) >= RICE_ARRAY_LEN(text))
+            return false;
+        wcscpy(text, home);
+        wcscat(text, rest);
+    }
+    for (i = 0; text[i]; i++)
+        if (text[i] == L'/')
+            text[i] = L'\\';
+    if (wcslen(text) >= cap)
+        return false;
+    wcscpy(out, text);
+    return true;
+}
+
+static bool is_directory(const wchar_t *path)
+{
+    DWORD attributes = GetFileAttributesW(path);
+
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+           (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+static int name_cmp(const void *a, const void *b)
+{
+    return _wcsicmp((const wchar_t *)a, (const wchar_t *)b);
+}
+
+/* Pure matching, no input or rendering: one level of subdirectories under
+ * the input's base directory, filtered by its name prefix and never
+ * recursive. Empty input or a base that is not a directory lists nothing;
+ * files are never listed. */
+static void dir_menu_update(dir_menu *menu, const wchar_t *input)
+{
+    wchar_t text[1024];
+    wchar_t pattern[1024];
+    size_t len, split, i;
+    WIN32_FIND_DATAW data;
+    HANDLE find;
+
+    menu->count = 0;
+    menu->selected = 0;
+    menu->top = 0;
+    menu->open = false;
+    menu->moved = false;
+    menu->base[0] = 0;
+    if (input[0] == 0 || !expand_input(input, text, RICE_ARRAY_LEN(text)))
+        return;
+
+    len = wcslen(text);
+    split = 0;
+    for (i = 0; i < len; i++)
+        if (text[i] == L'\\')
+            split = i + 1;
+    if (split == 0) {
+        wcscpy(menu->base, L".");
+    } else {
+        memcpy(menu->base, text, split * sizeof(wchar_t));
+        menu->base[split] = 0;
+    }
+    if (wcslen(text + split) >= RICE_MENU_NAME)
+        return;
+    if (!is_directory(menu->base))
+        return;
+
+    {
+        size_t base_len = wcslen(menu->base);
+
+        if (menu->base[base_len - 1] == L'\\')
+            _snwprintf(pattern, RICE_ARRAY_LEN(pattern), L"%s*", menu->base);
+        else if (menu->base[base_len - 1] == L':')
+            _snwprintf(pattern, RICE_ARRAY_LEN(pattern), L"%s\\*",
+                       menu->base);
+        else
+            _snwprintf(pattern, RICE_ARRAY_LEN(pattern), L"%s\\*",
+                       menu->base);
+        pattern[RICE_ARRAY_LEN(pattern) - 1] = 0;
+    }
+
+    find = FindFirstFileW(pattern, &data);
+    if (find == INVALID_HANDLE_VALUE)
+        return;
+    do {
+        if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            continue;
+        if (wcscmp(data.cFileName, L".") == 0 ||
+            wcscmp(data.cFileName, L"..") == 0)
+            continue;
+        if (_wcsnicmp(data.cFileName, text + split, wcslen(text + split)) != 0)
+            continue;
+        if (wcslen(data.cFileName) >= RICE_MENU_NAME)
+            continue;
+        if (menu->count >= RICE_MENU_MAX)
+            break;
+        wcscpy(menu->names[menu->count], data.cFileName);
+        menu->count++;
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+    qsort(menu->names, (size_t)menu->count, sizeof(menu->names[0]), name_cmp);
+    menu->open = menu->count > 0;
+}
+
+/* Recomputes the list only when the line or cursor moved: menu navigation
+ * (Up/Down) redraws without changing either, so the selection survives. */
+static void editor_menu_sync(line_editor *ed)
+{
+    if (ed->menu.len_seen == ed->len &&
+        ed->menu.cursor_seen == ed->cursor)
+        return;
+    ed->menu.len_seen = ed->len;
+    ed->menu.cursor_seen = ed->cursor;
+    if (ed->cursor != ed->len || memchr(ed->buf, ' ', ed->cursor) ||
+        memchr(ed->buf, '\t', ed->cursor)) {
+        ed->menu.count = 0;
+        ed->menu.open = false;
+        return;
+    }
+    {
+        char token[1024];
+        wchar_t input[1024];
+        size_t len = ed->cursor;
+
+        if (len >= sizeof(token))
+            len = sizeof(token) - 1;
+        memcpy(token, ed->buf, len);
+        token[len] = 0;
+        wide_from_utf8_buf(token, input, RICE_ARRAY_LEN(input));
+        dir_menu_update(&ed->menu, input);
+    }
+}
+
+/* Draws the visible entries under the line and returns how many rows that
+ * took, so editor_redraw can put the cursor back on the input line.
+ * `below` is how many rows are really left under the line on screen; the
+ * list never draws past the last one (that would scroll the window and
+ * push the earlier output away). One row is still shown when the prompt
+ * sits on the last row, letting the window scroll once rather than hiding
+ * the list entirely. */
+/* One list row, padded to clear the rest of the line: the in-place repaint
+ * overwrites rows without clearing the screen first. */
+static void editor_menu_row(line_editor *ed, int index)
+{
+    char utf8[RICE_MENU_NAME * 4];
+
+    utf8_from_wide_buf(ed->menu.names[index], utf8, sizeof(utf8));
+    if (index == ed->menu.selected)
+        sink_printf(ed->out, "\x1b[7m  %s \x1b[0m\x1b[K", utf8);
+    else
+        sink_printf(ed->out, "\x1b[2m  %s \x1b[0m\x1b[K", utf8);
+}
+
+/* Draws the visible entries under the line and returns how many rows that
+ * took, so editor_redraw can put the cursor back on the input line.
+ * `below` is how many rows are really left under the line on screen; the
+ * list never draws past the last one (that would scroll the window and
+ * push the earlier output away). One row is still shown when the prompt
+ * sits on the last row, letting the window scroll once rather than hiding
+ * the list entirely. */
+static int editor_draw_menu(line_editor *ed, int below)
+{
+    int visible = below;
+    int i;
+    int drawn = 0;
+
+    if (!ed->menu.open) {
+        ed->menu.shown = 0;
+        return 0;
+    }
+    if (visible > ed->menu.count)
+        visible = ed->menu.count;
+    if (visible > RICE_MENU_VISIBLE)
+        visible = RICE_MENU_VISIBLE;
+    if (visible < 1)
+        visible = 1;
+    if (ed->menu.selected < ed->menu.top)
+        ed->menu.top = ed->menu.selected;
+    if (ed->menu.selected >= ed->menu.top + visible)
+        ed->menu.top = ed->menu.selected - visible + 1;
+    for (i = ed->menu.top; i < ed->menu.count && drawn < visible;
+         i++, drawn++) {
+        sink_write(ed->out, "\r\n");
+        editor_menu_row(ed, i);
+    }
+    ed->menu.shown = drawn;
+    return drawn;
+}
+
 static void wrap_pos(int width, int cols, int *row, int *col)
 {
     if (width <= 0) {
@@ -2332,12 +2563,26 @@ static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
     int old_row, old_col;
     int end_row, end_col;
     int cur_row, cur_col;
+    int prompt_row = 0;
+    int below;
     int total = ed->prompt_cols + utf8_columns(ed->buf, ed->len);
     int cur = ed->prompt_cols + utf8_columns(ed->buf, ed->cursor);
 
     editor_update_suggestion(ed);
+    editor_menu_sync(ed);
+    wrap_pos(ed->drawn_abs, ed->cols, &old_row, &old_col);
+    {
+        /* Where the prompt starts on screen, so the list knows how many
+         * rows are really left under it. */
+        int abs_col, abs_row;
+
+        if (ed->console && rice_console_position(ed->console, &abs_col,
+                                                &abs_row))
+            prompt_row = fresh ? abs_row : abs_row - old_row;
+        if (prompt_row < 0)
+            prompt_row = 0;
+    }
     if (!fresh) {
-        wrap_pos(ed->drawn_abs, ed->cols, &old_row, &old_col);
         if (old_row > 0)
             sink_printf(ed->out, "\x1b[%dA", old_row);
         sink_write(ed->out, "\r\x1b[J");
@@ -2353,12 +2598,51 @@ static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
     }
     wrap_pos(total, ed->cols, &end_row, &end_col);
     wrap_pos(cur, ed->cols, &cur_row, &cur_col);
+    below = ed->rows - prompt_row - end_row - 1;
+    end_row += editor_draw_menu(ed, below);
     if (end_row > cur_row)
         sink_printf(ed->out, "\x1b[%dA", end_row - cur_row);
     sink_write(ed->out, "\r");
     if (cur_col > 0)
         sink_printf(ed->out, "\x1b[%dC", cur_col);
     ed->drawn_abs = cur;
+}
+
+/* Repaints only the list rows after the selection moved: the input line is
+ * left alone and nothing is cleared, so walking a long list does not blink.
+ * Cursor movement uses CSI B/A, which never scrolls the window. */
+static void editor_menu_repaint(line_editor *ed)
+{
+    int end_row, end_col;
+    int cur_row, cur_col;
+    int total = ed->prompt_cols + utf8_columns(ed->buf, ed->len);
+    int cur = ed->prompt_cols + utf8_columns(ed->buf, ed->cursor);
+    int i;
+    int drawn = 0;
+
+    if (!ed->menu.open || ed->menu.shown == 0)
+        return;
+    /* Scroll the window with the selection, as the full redraw does. */
+    if (ed->menu.selected < ed->menu.top)
+        ed->menu.top = ed->menu.selected;
+    if (ed->menu.selected >= ed->menu.top + ed->menu.shown)
+        ed->menu.top = ed->menu.selected - ed->menu.shown + 1;
+    wrap_pos(total, ed->cols, &end_row, &end_col);
+    wrap_pos(cur, ed->cols, &cur_row, &cur_col);
+    if (end_row + 1 > cur_row)
+        sink_printf(ed->out, "\x1b[%dB", end_row + 1 - cur_row);
+    for (i = ed->menu.top; i < ed->menu.count && drawn < ed->menu.shown;
+         i++, drawn++) {
+        if (drawn)
+            sink_write(ed->out, "\x1b[1B");
+        sink_write(ed->out, "\r");
+        editor_menu_row(ed, i);
+    }
+    if (end_row + drawn > cur_row)
+        sink_printf(ed->out, "\x1b[%dA", end_row + drawn - cur_row);
+    sink_write(ed->out, "\r");
+    if (cur_col > 0)
+        sink_printf(ed->out, "\x1b[%dC", cur_col);
 }
 
 static void editor_cancel_display(line_editor *ed)
@@ -2372,13 +2656,28 @@ static void editor_cancel_display(line_editor *ed)
     ed->drawn_abs = 0;
 }
 
-/* Hides the ghost text until the next edit or cursor move. */
+/* Esc, in layers like cmd's line editor: first closes the directory list,
+ * then hides the ghost text until the next edit or cursor move, and with
+ * nothing left to dismiss clears the line. */
 static void editor_dismiss(line_editor *ed, const char *prompt)
 {
     ed->esc_state = 0;
-    ed->suggestion_dismissed = true;
+    if (ed->menu.open) {
+        ed->menu.open = false;
+        editor_redraw(ed, prompt, false);
+        return;
+    }
     if (ed->suggestion_len) {
+        ed->suggestion_dismissed = true;
         ed->suggestion_len = 0;
+        editor_redraw(ed, prompt, false);
+        return;
+    }
+    ed->suggestion_dismissed = true;
+    if (ed->len) {
+        ed->len = 0;
+        ed->cursor = 0;
+        ed->buf[0] = 0;
         editor_redraw(ed, prompt, false);
     }
 }
@@ -2849,6 +3148,117 @@ static void rank_matches(path_match *matches, size_t count, size_t prefix_len)
     qsort(matches, count, sizeof(*matches), ranked_cmp);
 }
 
+/* Full path of one listed entry: the base directory plus the name, with a
+ * separator when the base does not already end in one. */
+static void menu_target(const dir_menu *menu, int index, wchar_t *out,
+                        size_t cap)
+{
+    size_t len = wcslen(menu->base);
+
+    if (len && menu->base[len - 1] == L'\\')
+        _snwprintf(out, cap, L"%s%s", menu->base, menu->names[index]);
+    else
+        _snwprintf(out, cap, L"%s\\%s", menu->base, menu->names[index]);
+    out[cap - 1] = 0;
+}
+
+/* A word the router already treats as a command: it must still run, not
+ * turn into a directory change. */
+static bool is_known_command(const char *token, size_t len)
+{
+    size_t i;
+    char word[256];
+    int node;
+
+    if (len == 0 || len >= sizeof(word))
+        return false;
+    for (i = 0; i < RICE_ARRAY_LEN(cmd_words); i++)
+        if (token_matches(token, len, cmd_words[i]))
+            return true;
+    for (i = 0; i < RICE_ARRAY_LEN(ps_alias_words); i++)
+        if (token_matches(token, len, ps_alias_words[i]))
+            return true;
+    if (token_matches(token, len, "cd") || token_matches(token, len, "chdir") ||
+        token_matches(token, len, "sl") ||
+        token_matches(token, len, "set-location") ||
+        token_matches(token, len, "set") || token_matches(token, len, "cls") ||
+        token_matches(token, len, "clear") ||
+        token_matches(token, len, "exit") || token_matches(token, len, "quit"))
+        return true;
+    command_index_build();
+    memcpy(word, token, len);
+    word[len] = 0;
+    node = trie_walk(word);
+    return node >= 0 && trie[node].terminal;
+}
+
+/* Enter: a single path token that names a directory goes there instead of
+ * running. What was typed wins when it already is a directory ("../" means
+ * the parent, not its first entry); otherwise the selected entry of the
+ * open list is used. Commands always win over directories of the same
+ * name. */
+static bool editor_menu_accept(line_editor *ed)
+{
+    wchar_t input[1024];
+    wchar_t target[1024];
+
+    if (ed->cursor == 0 || ed->cursor != ed->len)
+        return false;
+    if (memchr(ed->buf, ' ', ed->cursor) || memchr(ed->buf, '\t', ed->cursor))
+        return false;
+    if (is_known_command(ed->buf, ed->len))
+        return false;
+    wide_from_utf8_buf(ed->buf, input, RICE_ARRAY_LEN(input));
+    if (!expand_input(input, target, RICE_ARRAY_LEN(target)))
+        return false;
+    if (ed->menu.open && ed->menu.moved && ed->menu.count > 0) {
+        menu_target(&ed->menu, ed->menu.selected, target,
+                    RICE_ARRAY_LEN(target));
+    } else if (!is_directory(target)) {
+        if (!ed->menu.open || ed->menu.count == 0)
+            return false;
+        menu_target(&ed->menu, ed->menu.selected, target,
+                    RICE_ARRAY_LEN(target));
+    }
+    if (!SetCurrentDirectoryW(target))
+        return false;
+    ed->menu.open = false;
+    ed->buf[0] = 0;
+    ed->len = 0;
+    ed->cursor = 0;
+    return true;
+}
+
+/* Tab with the list open: insert the selected directory, with a trailing
+ * separator so the next Tab descends into it. */
+static void editor_menu_complete(line_editor *ed, const char *prompt)
+{
+    wchar_t target[1024];
+    char utf8[1024];
+    size_t start = ed->cursor;
+
+    while (start > 0 && ed->buf[start - 1] != ' ' && ed->buf[start - 1] != '\t')
+        start--;
+    menu_target(&ed->menu, ed->menu.selected, target,
+                RICE_ARRAY_LEN(target) - 1);
+    {
+        size_t len = wcslen(target);
+
+        target[len] = L'\\';
+        target[len + 1] = 0;
+    }
+    if (!utf8_from_wide_buf(target, utf8, sizeof(utf8))) {
+        editor_beep(ed);
+        return;
+    }
+    if (!editor_replace(ed, start, ed->cursor, utf8, strlen(utf8))) {
+        editor_beep(ed);
+        return;
+    }
+    ed->menu.open = false;
+    editor_redraw(ed, prompt, false);
+}
+
 static void editor_complete(line_editor *ed, const char *prompt)
 {
     size_t start = ed->cursor;
@@ -3064,10 +3474,26 @@ static void editor_escape_key(line_editor *ed, const char *params, char final,
 
     switch (final) {
     case 'A':
-        editor_history(ed, -1, prompt);
+        if (ed->menu.open) {
+            if (ed->menu.selected > 0) {
+                ed->menu.selected--;
+                ed->menu.moved = true;
+                editor_menu_repaint(ed);
+            }
+        } else {
+            editor_history(ed, -1, prompt);
+        }
         break;
     case 'B':
-        editor_history(ed, 1, prompt);
+        if (ed->menu.open) {
+            if (ed->menu.selected + 1 < ed->menu.count) {
+                ed->menu.selected++;
+                ed->menu.moved = true;
+                editor_menu_repaint(ed);
+            }
+        } else {
+            editor_history(ed, 1, prompt);
+        }
         break;
     case 'D':
         {
@@ -3215,18 +3641,19 @@ static edit_action editor_feed(line_editor *ed, const char *prompt,
         ed->esc_len = 0;
         return EDIT_NONE;
     }
-    if (byte == '\r') {
+    if (byte == '\r' || byte == '\n') {
         ed->tab_armed = false;
-        return EDIT_SUBMIT_CR;
-    }
-    if (byte == '\n') {
-        ed->tab_armed = false;
-        return EDIT_SUBMIT_LF;
+        if (editor_menu_accept(ed))
+            return EDIT_NAVIGATE;
+        return byte == '\r' ? EDIT_SUBMIT_CR : EDIT_SUBMIT_LF;
     }
     if (byte == 0x03)
         return EDIT_CANCEL;
     if (byte == '\t') {
-        editor_complete(ed, prompt);
+        if (ed->menu.open)
+            editor_menu_complete(ed, prompt);
+        else
+            editor_complete(ed, prompt);
         return EDIT_NONE;
     }
 
@@ -3329,14 +3756,19 @@ static int read_line(sink *out, rice_console *console, const char *prompt,
 
     memset(&ed, 0, sizeof(ed));
     ed.out = out;
+    ed.console = console;
     ed.buf = buf;
     ed.cap = cap;
     ed.cols = 80;
+    ed.rows = 25;
     {
         int cols = 0, rows = 0;
 
-        if (rice_console_size(console, &cols, &rows) && cols > 0)
+        if (rice_console_size(console, &cols, &rows) && cols > 0) {
             ed.cols = cols;
+            if (rows > 0)
+                ed.rows = rows;
+        }
     }
     ed.prompt_cols = utf8_columns(prompt, strlen(prompt));
     ed.drawn_abs = ed.prompt_cols;
@@ -3377,10 +3809,21 @@ static int read_line(sink *out, rice_console *console, const char *prompt,
                 editor_cancel_display(&ed);
                 return 0;
             }
+            if (action == EDIT_NAVIGATE) {
+                /* The directory already changed; the router prints the
+                 * next prompt in it. The typed line stays visible, the
+                 * list below it is erased. */
+                sink_write(out, "\x1b[J\r\n");
+                return 0;
+            }
             if (action == EDIT_SUBMIT_CR || action == EDIT_SUBMIT_LF) {
                 size_t next = (size_t)i + 1;
 
                 ed.suggestion_dismissed = true;
+                if (ed.menu.open) {
+                    ed.menu.open = false;
+                    editor_redraw(&ed, prompt, false);
+                }
                 if (ed.cursor != ed.len) {
                     ed.cursor = ed.len;
                     editor_redraw(&ed, prompt, false);
@@ -3581,41 +4024,30 @@ static void parent_shell_path(wchar_t *exe, size_t cap)
         exe[0] = 0;
 }
 
-/* A child process cannot change its parent's directory: after `cd` inside
- * rice and `exit`, the calling shell is still where it was. Start that shell
- * again in rice's last directory and wait for it, so the user lands where
- * they left off. False when the shell cannot be told or started; the caller
- * then prints the line to apply instead. */
-static bool reopen_parent_shell(rice_console *console, const wchar_t *cwd)
+/* Shell wrappers (rice.cmd, rice.ps1) set RICE_CWD_FILE and change the
+ * caller's directory themselves: a child cannot do it, but the wrapper
+ * runs in the caller's shell. Rice just reports where it ended. True when
+ * the file was written, so the nested-shell fallback is skipped. */
+static bool report_cwd_for_wrapper(void)
 {
-    wchar_t exe[1024];
-    wchar_t command[1200];
-    STARTUPINFOW startup;
-    PROCESS_INFORMATION process;
+    wchar_t file[1024];
+    wchar_t cwd[1024];
+    char utf8[4096];
+    FILE *out;
+    DWORD got = GetEnvironmentVariableW(L"RICE_CWD_FILE", file,
+                                        RICE_ARRAY_LEN(file));
 
-    parent_shell_path(exe, RICE_ARRAY_LEN(exe));
-    if (!exe[0])
+    if (got == 0 || got >= RICE_ARRAY_LEN(file))
         return false;
-    /* -NoLogo keeps a restarted PowerShell from printing its banner; cmd
-     * has none. The profile still loads, so aliases and functions stay. */
-    if (strcmp(shell_name(exe), "cmd") == 0)
-        _snwprintf(command, RICE_ARRAY_LEN(command), L"\"%s\"", exe);
-    else
-        _snwprintf(command, RICE_ARRAY_LEN(command), L"\"%s\" -NoLogo", exe);
-    command[RICE_ARRAY_LEN(command) - 1] = 0;
-
-    rice_console_suspend(console);
-    ZeroMemory(&startup, sizeof(startup));
-    startup.cb = sizeof(startup);
-    if (!CreateProcessW(exe, command, NULL, NULL, TRUE, 0, NULL, cwd,
-                        &startup, &process)) {
-        rice_console_resume(console);
+    if (!GetCurrentDirectoryW(RICE_ARRAY_LEN(cwd), cwd) ||
+        !utf8_from_wide_buf(cwd, utf8, sizeof(utf8)))
         return false;
-    }
-    CloseHandle(process.hThread);
-    WaitForSingleObject(process.hProcess, INFINITE);
-    CloseHandle(process.hProcess);
-    rice_console_resume(console);
+    out = _wfopen(file, L"wb");
+    if (!out)
+        return false;
+    fputs(utf8, out);
+    fputc('\n', out);
+    fclose(out);
     return true;
 }
 
@@ -3709,17 +4141,10 @@ int rice_router_run(rice_console *console, bool banner)
 
     session_close();
     sink_write(&out, "\r\n");
-    {
-        wchar_t now[1024];
-        bool moved = start_cwd[0] &&
-                     GetCurrentDirectoryW(RICE_ARRAY_LEN(now), now) &&
-                     _wcsicmp(now, start_cwd) != 0;
-
-        /* The shell started below stays attached to this console until the
-         * user leaves it, so rice keeps ignoring Ctrl+C during that time. */
-        if (!moved || !reopen_parent_shell(console, now))
-            print_exit_hint(&out, start_cwd);
-    }
+    /* The wrappers move the caller's shell; a direct run only gets the
+     * hint. Never start a nested shell: `exit` must exit. */
+    if (!report_cwd_for_wrapper())
+        print_exit_hint(&out, start_cwd);
     SetConsoleCtrlHandler(router_ctrl_handler, FALSE);
     return 0;
 }

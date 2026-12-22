@@ -357,6 +357,9 @@ static void fixture(void)
     CreateDirectoryW(p, NULL);
     wcscat(p, L"\\src");
     CreateDirectoryW(p, NULL);
+    wcscpy(p, root);
+    wcscat(p, L"\\dirs\\notes.txt");
+    touch(p);
 
     wcscpy(p, root);
     wcscat(p, L"\\menu");
@@ -383,13 +386,19 @@ static void fixture(void)
     }
 }
 
-/* How often `needle` appears after the last full clear (the last redraw). */
-static int count_after_last_clear(const char *needle)
+/* How often `needle` appears after the last prompt draw, i.e. in the last
+ * frame (the prompt is written cyan at the start of every redraw). */
+static int count_in_last_frame(const char *needle)
 {
-    const char *at = strrchr(captured, 'J');
+    const char *at = NULL;
+    const char *scan = captured;
     int count = 0;
 
-    at = at ? at + 1 : captured;
+    while ((scan = strstr(scan, "\x1b[36m")) != NULL) {
+        at = scan;
+        scan += 5;
+    }
+    at = at ? at : captured;
     while ((at = strstr(at, needle)) != NULL) {
         count++;
         at += strlen(needle);
@@ -479,6 +488,17 @@ int main(void)
     run("ctrl+k", "abc def\x1b[D\x1b[D\x1b[D\x0b\r", "abc ", 0);
     run("ctrl+w", "abc def\x17\r", "abc ", 0);
     run("ctrl+a/e", "abc\x01X\x05Y\r", "XabcY", 0);
+    /* cursor placement is relative: no CR after the prompt (that made it
+     * jump to column 0 and back on every key) */
+    read_one("abc\x1b[D", 0, line, sizeof(line));
+    if (count_in_last_frame("\r") != 0 ||
+        count_in_last_frame("\x1b[1D") != 1) {
+        printf("FAIL %-44s cr %d left %d\n", "cursor moves without CR",
+               count_in_last_frame("\r"), count_in_last_frame("\x1b[1D"));
+        failures++;
+    } else {
+        printf("ok   %-44s\n", "cursor moves without CR");
+    }
 
     /* word movement, both encodings */
     run("ctrl+left CSI 1;5", "one two three\x1b[1;5DX\r", "one two Xthree", 0);
@@ -506,7 +526,7 @@ int main(void)
     run("directory gets separator", "cd s\t\r", "cd src\\", 0);
     enter(L"unique");
     run("no match keeps line", "vi zz\t\r", "vi zz", 0);
-    run("completion keeps tail", "LI X\x1b[D\x1b[D\t\r", "LICENSE X", 0);
+    run("completion keeps tail", "LI\x1b[D\t\r", "LICENSEI", 0);
 
     /* executable completion from PATH */
     {
@@ -757,12 +777,23 @@ int main(void)
             printf("ok   %-44s\n", "dir match relative parent");
         }
         dir_menu_update(&menu, L"LI");
-        if (menu.count != 0) {
-            printf("FAIL %-44s count %d\n", "files are never listed",
+        if (menu.count != 1 || wcscmp(menu.names[0], L"LICENSE") != 0 ||
+            menu.is_dir[0]) {
+            printf("FAIL %-44s count %d\n", "files are listed too",
                    menu.count);
             failures++;
         } else {
-            printf("ok   %-44s\n", "files are never listed");
+            printf("ok   %-44s\n", "files are listed too");
+        }
+        enter(L"");
+        dir_menu_update(&menu, L"dirs\\");
+        if (menu.count != 2 || wcscmp(menu.names[0], L"src") != 0 ||
+            !menu.is_dir[0] || menu.is_dir[1]) {
+            printf("FAIL %-44s count %d\n", "directories come first",
+                   menu.count);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "directories come first");
         }
         dir_menu_update(&menu, L"");
         dir_menu_update(&menu, L"nope\\x");
@@ -798,6 +829,9 @@ int main(void)
         enter(L"");
         menu_case("tab completes the selection", "menu\\a\t\r", "", L"alpha");
         enter(L"");
+        enter(L"unique");
+        menu_case("tab completes a file", "LI\t\r", "LICENSE", L"unique");
+        enter(L"");
         /* space accepts the selection and is not typed itself */
         menu_case("space completes the selection", "menu\\a b\r",
                   "menu\\alpha\\b", L"rice-tab-harness");
@@ -825,7 +859,7 @@ int main(void)
 
         /* Menu rows of the last redraw: each starts with CRLF (the selected
          * row is reverse video, not dim). */
-#define LAST_MENU_ROWS() drawn = count_after_last_clear("\r\n")
+#define LAST_MENU_ROWS() drawn = count_in_last_frame("\r\n")
 
         enter(L"");
         console_row = 0;
@@ -865,12 +899,12 @@ int main(void)
          * original draw get 8 more row writes, with no new CRLF (a full
          * redraw would add 8) and no clear. */
         read_one("many\\\x1b[B", 0, line, sizeof(line));
-        if (count_after_last_clear("\x1b[K") != 16 ||
-            count_after_last_clear("\r\n") != 8) {
+        if (count_in_last_frame("\x1b[K") != 16 ||
+            count_in_last_frame("\r\n") != 8) {
             printf("FAIL %-44s rows %d crlf %d\n",
                    "selection repaints in place",
-                   count_after_last_clear("\x1b[K"),
-                   count_after_last_clear("\r\n"));
+                   count_in_last_frame("\x1b[K"),
+                   count_in_last_frame("\r\n"));
             failures++;
         } else {
             printf("ok   %-44s\n", "selection repaints in place");
@@ -950,6 +984,13 @@ int main(void)
             failures++;
         } else {
             printf("ok   %-44s\n", "ghost drawn gray");
+        }
+        /* cursor back at the end of the typed text, not after the ghost */
+        if (count_in_last_frame("\x1b[5D") != 1) {
+            printf("FAIL %-44s\n", "cursor before the ghost");
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "cursor before the ghost");
         }
     }
 

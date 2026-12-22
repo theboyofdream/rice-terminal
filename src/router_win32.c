@@ -2057,16 +2057,19 @@ typedef struct {
  * and the window barely moves when the selection walks it. */
 #define RICE_MENU_VISIBLE 8
 
-/* Implicit directory navigation: while the line is a single path token,
- * the subdirectories matching it are listed under the prompt. The base is
- * the part before the last separator; names keep the casing on disk. */
+/* Implicit path navigation: while the line is a single path token, the
+ * matching entries are listed under the prompt - directories first (Enter
+ * goes into them), then files. The base is the part before the last
+ * separator; names keep the casing on disk. */
 typedef struct {
     wchar_t base[1024];
     wchar_t names[RICE_MENU_MAX][RICE_MENU_NAME];
+    bool is_dir[RICE_MENU_MAX];
     int count;
     int selected;
     int top;  /* first visible row, for scrolling */
     int shown; /* rows drawn by the last redraw */
+    int last_col; /* column the last drawn row ends at */
     bool open;
     bool moved; /* Up/Down picked an entry explicitly */
     size_t len_seen;    /* buffer state the list was computed from */
@@ -2440,15 +2443,33 @@ static bool is_directory(const wchar_t *path)
            (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
-static int name_cmp(const void *a, const void *b)
+/* Directories first, then files, each by name. Insertion sort: the list is
+ * short and the entries keep their parallel is_dir flags. */
+static void menu_sort(dir_menu *menu)
 {
-    return _wcsicmp((const wchar_t *)a, (const wchar_t *)b);
+    int i;
+
+    for (i = 1; i < menu->count; i++) {
+        wchar_t name[RICE_MENU_NAME];
+        bool is_dir = menu->is_dir[i];
+        int j = i - 1;
+
+        wcscpy(name, menu->names[i]);
+        while (j >= 0 && ((!menu->is_dir[j] && is_dir) ||
+                          (menu->is_dir[j] == is_dir &&
+                           _wcsicmp(menu->names[j], name) > 0))) {
+            wcscpy(menu->names[j + 1], menu->names[j]);
+            menu->is_dir[j + 1] = menu->is_dir[j];
+            j--;
+        }
+        wcscpy(menu->names[j + 1], name);
+        menu->is_dir[j + 1] = is_dir;
+    }
 }
 
-/* Pure matching, no input or rendering: one level of subdirectories under
- * the input's base directory, filtered by its name prefix and never
- * recursive. Empty input or a base that is not a directory lists nothing;
- * files are never listed. */
+/* Pure matching, no input or rendering: one level of entries under the
+ * input's base directory, filtered by its name prefix and never recursive.
+ * Empty input or a base that is not a directory lists nothing. */
 static void dir_menu_update(dir_menu *menu, const wchar_t *input)
 {
     wchar_t text[1024];
@@ -2500,8 +2521,6 @@ static void dir_menu_update(dir_menu *menu, const wchar_t *input)
     if (find == INVALID_HANDLE_VALUE)
         return;
     do {
-        if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-            continue;
         if (wcscmp(data.cFileName, L".") == 0 ||
             wcscmp(data.cFileName, L"..") == 0)
             continue;
@@ -2512,10 +2531,12 @@ static void dir_menu_update(dir_menu *menu, const wchar_t *input)
         if (menu->count >= RICE_MENU_MAX)
             break;
         wcscpy(menu->names[menu->count], data.cFileName);
+        menu->is_dir[menu->count] =
+            (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         menu->count++;
     } while (FindNextFileW(find, &data));
     FindClose(find);
-    qsort(menu->names, (size_t)menu->count, sizeof(menu->names[0]), name_cmp);
+    menu_sort(menu);
     menu->open = menu->count > 0;
 }
 
@@ -2560,15 +2581,22 @@ static void editor_menu_sync(line_editor *ed)
  * dim: conhost renders SGR 2 as normal text. The selection is only
  * highlighted once Up/Down picked it - nothing is highlighted just because
  * the list opened. */
-static void editor_menu_row(line_editor *ed, int index)
+static int editor_menu_row(line_editor *ed, int index)
 {
     char utf8[RICE_MENU_NAME * 4];
+    int width;
 
     utf8_from_wide_buf(ed->menu.names[index], utf8, sizeof(utf8));
+    /* 2 spaces, name, separator for directories, 1 space */
+    width = 3 + utf8_columns(utf8, strlen(utf8)) +
+            (ed->menu.is_dir[index] ? 1 : 0);
     if (index == ed->menu.selected && ed->menu.moved)
-        sink_printf(ed->out, "\x1b[7m  %s \x1b[0m\x1b[K", utf8);
+        sink_printf(ed->out, "\x1b[7m  %s%s \x1b[0m\x1b[K", utf8,
+                    ed->menu.is_dir[index] ? L"\\" : L"");
     else
-        sink_printf(ed->out, "\x1b[90m  %s \x1b[0m\x1b[K", utf8);
+        sink_printf(ed->out, "\x1b[90m  %s%s \x1b[0m\x1b[K", utf8,
+                    ed->menu.is_dir[index] ? L"\\" : L"");
+    return width;
 }
 
 /* Draws the visible entries under the line and returns how many rows that
@@ -2601,7 +2629,7 @@ static int editor_draw_menu(line_editor *ed, int below)
     for (i = ed->menu.top; i < ed->menu.count && drawn < visible;
          i++, drawn++) {
         sink_write(ed->out, "\r\n");
-        editor_menu_row(ed, i);
+        ed->menu.last_col = editor_menu_row(ed, i);
     }
     ed->menu.shown = drawn;
     return drawn;
@@ -2626,8 +2654,58 @@ static void editor_beep(line_editor *ed)
     sink_write(ed->out, "\a");
 }
 
+/* Batches one redraw into a single console write. Many small writes made
+ * the cursor flicker: the console redraws it between them. */
+typedef struct {
+    sink *out;
+    rice_router_io io;
+    sink sink;
+    char data[16384];
+    size_t len;
+} editor_frame;
+
+static void frame_write(void *user, const char *data, size_t len)
+{
+    editor_frame *frame = user;
+
+    if (len > sizeof(frame->data)) {
+        if (frame->len)
+            sink_raw(frame->out, frame->data, frame->len);
+        frame->len = 0;
+        sink_raw(frame->out, data, len);
+        return;
+    }
+    if (frame->len + len > sizeof(frame->data)) {
+        sink_raw(frame->out, frame->data, frame->len);
+        frame->len = 0;
+    }
+    memcpy(frame->data + frame->len, data, len);
+    frame->len += len;
+}
+
+static void editor_frame_open(editor_frame *frame, line_editor *ed)
+{
+    frame->out = ed->out;
+    frame->len = 0;
+    memset(&frame->io, 0, sizeof(frame->io));
+    frame->io.user = frame;
+    frame->io.write = frame_write;
+    memset(&frame->sink, 0, sizeof(frame->sink));
+    frame->sink.io = &frame->io;
+    ed->out = &frame->sink;
+}
+
+static void editor_frame_close(editor_frame *frame, line_editor *ed)
+{
+    ed->out = frame->out;
+    if (frame->len)
+        sink_raw(frame->out, frame->data, frame->len);
+    frame->len = 0;
+}
+
 static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
 {
+    editor_frame frame;
     int old_row, old_col;
     int end_row, end_col;
     int cur_row, cur_col;
@@ -2650,10 +2728,11 @@ static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
         if (prompt_row < 0)
             prompt_row = 0;
     }
+    editor_frame_open(&frame, ed);
     if (!fresh) {
         if (old_row > 0)
             sink_printf(ed->out, "\x1b[%dA", old_row);
-        sink_write(ed->out, "\r\x1b[J");
+        sink_write(ed->out, "\r");
     }
     sink_printf(ed->out, "\x1b[36m%s\x1b[0m", prompt);
     sink_raw(ed->out, ed->buf, ed->len);
@@ -2668,12 +2747,29 @@ static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
     wrap_pos(total, ed->cols, &end_row, &end_col);
     wrap_pos(cur, ed->cols, &cur_row, &cur_col);
     below = ed->rows - prompt_row - end_row - 1;
-    end_row += editor_draw_menu(ed, below);
-    if (end_row > cur_row)
-        sink_printf(ed->out, "\x1b[%dA", end_row - cur_row);
-    sink_write(ed->out, "\r");
-    if (cur_col > 0)
-        sink_printf(ed->out, "\x1b[%dC", cur_col);
+    {
+        int extra = editor_draw_menu(ed, below);
+        /* Column where the painted frame really ends: the list's last row
+         * when one was drawn, else the line plus the ghost text after it. */
+        int last_row = end_row + extra;
+        int last_col = extra
+                           ? ed->menu.last_col
+                           : end_col + (ed->suggestion_len
+                                            ? utf8_columns(ed->suggestion,
+                                                           ed->suggestion_len)
+                                            : 0);
+
+        sink_write(ed->out, "\x1b[J");
+        /* Relative moves only: going through column 0 (CR) made the cursor
+         * visibly jump left and back on every key. */
+        if (last_row > cur_row)
+            sink_printf(ed->out, "\x1b[%dA", last_row - cur_row);
+        if (last_col > cur_col)
+            sink_printf(ed->out, "\x1b[%dD", last_col - cur_col);
+        else if (last_col < cur_col)
+            sink_printf(ed->out, "\x1b[%dC", cur_col - last_col);
+    }
+    editor_frame_close(&frame, ed);
     ed->drawn_abs = cur;
 }
 
@@ -2682,6 +2778,7 @@ static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
  * Cursor movement uses CSI B/A, which never scrolls the window. */
 static void editor_menu_repaint(line_editor *ed)
 {
+    editor_frame frame;
     int end_row, end_col;
     int cur_row, cur_col;
     int total = ed->prompt_cols + utf8_columns(ed->buf, ed->len);
@@ -2698,6 +2795,7 @@ static void editor_menu_repaint(line_editor *ed)
         ed->menu.top = ed->menu.selected - ed->menu.shown + 1;
     wrap_pos(total, ed->cols, &end_row, &end_col);
     wrap_pos(cur, ed->cols, &cur_row, &cur_col);
+    editor_frame_open(&frame, ed);
     if (end_row + 1 > cur_row)
         sink_printf(ed->out, "\x1b[%dB", end_row + 1 - cur_row);
     for (i = ed->menu.top; i < ed->menu.count && drawn < ed->menu.shown;
@@ -2705,13 +2803,15 @@ static void editor_menu_repaint(line_editor *ed)
         if (drawn)
             sink_write(ed->out, "\x1b[1B");
         sink_write(ed->out, "\r");
-        editor_menu_row(ed, i);
+        ed->menu.last_col = editor_menu_row(ed, i);
     }
     if (end_row + drawn > cur_row)
         sink_printf(ed->out, "\x1b[%dA", end_row + drawn - cur_row);
-    sink_write(ed->out, "\r");
-    if (cur_col > 0)
-        sink_printf(ed->out, "\x1b[%dC", cur_col);
+    if (ed->menu.last_col > cur_col)
+        sink_printf(ed->out, "\x1b[%dD", ed->menu.last_col - cur_col);
+    else if (ed->menu.last_col < cur_col)
+        sink_printf(ed->out, "\x1b[%dC", cur_col - ed->menu.last_col);
+    editor_frame_close(&frame, ed);
 }
 
 static void editor_cancel_display(line_editor *ed)
@@ -3305,12 +3405,22 @@ static void editor_menu_complete(line_editor *ed, const char *prompt)
     wchar_t target[1024];
     char utf8[1024];
     size_t start = ed->cursor;
+    size_t i;
+    bool has_separator = false;
 
     while (start > 0 && ed->buf[start - 1] != ' ' && ed->buf[start - 1] != '\t')
         start--;
-    menu_target(&ed->menu, ed->menu.selected, target,
-                RICE_ARRAY_LEN(target) - 1);
-    {
+    for (i = start; i < ed->cursor; i++)
+        if (ed->buf[i] == '\\' || ed->buf[i] == '/')
+            has_separator = true;
+    /* Without a separator the base is just the working directory: insert the
+     * bare name rather than prefixing ".\". */
+    if (has_separator)
+        menu_target(&ed->menu, ed->menu.selected, target,
+                    RICE_ARRAY_LEN(target) - 1);
+    else
+        wcscpy(target, ed->menu.names[ed->menu.selected]);
+    if (ed->menu.is_dir[ed->menu.selected]) {
         size_t len = wcslen(target);
 
         target[len] = L'\\';

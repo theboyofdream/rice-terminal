@@ -2149,17 +2149,21 @@ static int utf8_columns(const char *text, size_t len)
 /* ---------------------------------------------------------------- */
 
 static char router_history[RICE_ROUTER_HISTORY_MAX][RICE_ROUTER_HISTORY_LINE];
+/* Failed commands are recalled with Up/Down but never suggested. */
+static bool router_history_failed[RICE_ROUTER_HISTORY_MAX];
 static size_t router_history_count;
 
 /* On-disk history, so completion and suggestions survive a restart. The
- * file grows by appends and is rewritten from the ring when it gets big. */
+ * file grows by appends and is rewritten from the ring when it gets big.
+ * A failed line is stored with a leading 0x02 marker. */
 #define RICE_HISTORY_FILE_MAX (64 * 1024)
+#define RICE_HISTORY_FAILED '\x02'
 
 static bool history_loaded;
 static bool history_loading;
 static size_t history_bytes;
 
-static bool router_history_add(const char *line, size_t len);
+static bool router_history_add(const char *line, size_t len, bool ok);
 
 static bool config_dir_path(wchar_t *out, size_t cap)
 {
@@ -2196,6 +2200,8 @@ static void history_save(void)
     if (!file)
         return;
     for (i = 0; i < router_history_count; i++) {
+        if (router_history_failed[i])
+            fputc(RICE_HISTORY_FAILED, file);
         fputs(router_history[i], file);
         fputc('\n', file);
     }
@@ -2220,18 +2226,21 @@ static void history_load(void)
     history_loading = true;
     while (fgets(line, sizeof(line), file)) {
         size_t len = strlen(line);
+        bool failed = line[0] == RICE_HISTORY_FAILED;
 
         while (len && (line[len - 1] == '\n' || line[len - 1] == '\r'))
             line[--len] = 0;
-        if (len)
-            router_history_add(line, len);
+        if (failed)
+            router_history_add(line + 1, len - 1, false);
+        else if (len)
+            router_history_add(line, len, true);
     }
     history_loading = false;
     history_bytes = (size_t)ftell(file);
     fclose(file);
 }
 
-static void history_append(const char *line, size_t len)
+static void history_append(const char *line, size_t len, bool ok)
 {
     wchar_t dir[1024];
     wchar_t path[1024];
@@ -2246,18 +2255,53 @@ static void history_append(const char *line, size_t len)
     file = _wfopen(path, L"ab");
     if (!file)
         return;
-    fwrite(line, 1, len, file);
-    fputc('\n', file);
+    /* One fwrite for the whole record: an appending write is atomic, so
+     * several rice instances never interleave halves of a line. */
+    {
+        char record[RICE_ROUTER_HISTORY_LINE + 2];
+        size_t used = 0;
+
+        if (!ok)
+            record[used++] = RICE_HISTORY_FAILED;
+        memcpy(record + used, line, len);
+        used += len;
+        record[used++] = '\n';
+        fwrite(record, 1, used, file);
+        history_bytes += used;
+    }
     fclose(file);
-    history_bytes += len + 1;
     if (history_bytes > RICE_HISTORY_FILE_MAX)
         history_save();
 }
 
+/* Several rice instances share the history file. Called at each prompt: when
+ * another instance appended (or compacted), the ring is reloaded instead of
+ * keeping a stale copy. True when it reloaded. */
+static bool history_reload(void)
+{
+    wchar_t path[1024];
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    unsigned long long size;
+
+    if (!history_file_path(path, RICE_ARRAY_LEN(path)))
+        return false;
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &info))
+        return false;
+    size = ((unsigned long long)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+    if (size == (unsigned long long)history_bytes)
+        return false;
+    router_history_count = 0;
+    memset(router_history_failed, 0, sizeof(router_history_failed));
+    history_loaded = false;
+    history_bytes = 0;
+    history_load();
+    return true;
+}
+
 /* Records an executed line. Empty, whitespace-only, overlong and repeated
  * lines are skipped; the oldest entry drops out when the ring is full.
- * True when the line was kept. */
-static bool router_history_add(const char *line, size_t len)
+ * `ok` is false for a command that failed. True when the line was kept. */
+static bool router_history_add(const char *line, size_t len, bool ok)
 {
     size_t i;
 
@@ -2274,10 +2318,13 @@ static bool router_history_add(const char *line, size_t len)
     if (router_history_count == RICE_ROUTER_HISTORY_MAX) {
         memmove(router_history[0], router_history[1],
                 (RICE_ROUTER_HISTORY_MAX - 1) * RICE_ROUTER_HISTORY_LINE);
+        memmove(router_history_failed, router_history_failed + 1,
+                (RICE_ROUTER_HISTORY_MAX - 1) * sizeof(bool));
         router_history_count--;
     }
     memcpy(router_history[router_history_count], line, len);
     router_history[router_history_count][len] = 0;
+    router_history_failed[router_history_count] = !ok;
     router_history_count++;
     return true;
 }
@@ -2301,6 +2348,8 @@ static size_t router_history_suggest(const char *line, size_t len, char *out,
         size_t suffix_len;
         size_t k;
 
+        if (router_history_failed[i - 1])
+            continue;
         if (entry_len <= len)
             continue;
         for (k = 0; k < len; k++) {
@@ -2507,16 +2556,19 @@ static void editor_menu_sync(line_editor *ed)
  * sits on the last row, letting the window scroll once rather than hiding
  * the list entirely. */
 /* One list row, padded to clear the rest of the line: the in-place repaint
- * overwrites rows without clearing the screen first. */
+ * overwrites rows without clearing the screen first. Gray is SGR 90, not
+ * dim: conhost renders SGR 2 as normal text. The selection is only
+ * highlighted once Up/Down picked it - nothing is highlighted just because
+ * the list opened. */
 static void editor_menu_row(line_editor *ed, int index)
 {
     char utf8[RICE_MENU_NAME * 4];
 
     utf8_from_wide_buf(ed->menu.names[index], utf8, sizeof(utf8));
-    if (index == ed->menu.selected)
+    if (index == ed->menu.selected && ed->menu.moved)
         sink_printf(ed->out, "\x1b[7m  %s \x1b[0m\x1b[K", utf8);
     else
-        sink_printf(ed->out, "\x1b[2m  %s \x1b[0m\x1b[K", utf8);
+        sink_printf(ed->out, "\x1b[90m  %s \x1b[0m\x1b[K", utf8);
 }
 
 /* Draws the visible entries under the line and returns how many rows that
@@ -2608,7 +2660,8 @@ static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
     /* Ghost text after the line. It is only shown when it fits on this row,
      * so the cursor math below (which ignores it) stays correct. */
     if (ed->suggestion_len) {
-        sink_write(ed->out, "\x1b[2m");
+        /* Gray (SGR 90), not dim: conhost renders SGR 2 as normal text. */
+        sink_write(ed->out, "\x1b[90m");
         sink_raw(ed->out, ed->suggestion, ed->suggestion_len);
         sink_write(ed->out, "\x1b[0m");
     }
@@ -3021,6 +3074,16 @@ static size_t usage_count;
 static unsigned usage_seq;
 static bool usage_loaded;
 
+static usage_entry *usage_find(const char *name)
+{
+    size_t i;
+
+    for (i = 0; i < usage_count; i++)
+        if (_stricmp(usage[i].name, name) == 0)
+            return &usage[i];
+    return NULL;
+}
+
 static bool usage_file_path(wchar_t *out, size_t cap)
 {
     wchar_t dir[1024];
@@ -3030,16 +3093,6 @@ static bool usage_file_path(wchar_t *out, size_t cap)
     _snwprintf(out, cap, L"%s\\usage", dir);
     out[cap - 1] = 0;
     return true;
-}
-
-static usage_entry *usage_find(const char *name)
-{
-    size_t i;
-
-    for (i = 0; i < usage_count; i++)
-        if (_stricmp(usage[i].name, name) == 0)
-            return &usage[i];
-    return NULL;
 }
 
 static void usage_save(void)
@@ -3491,9 +3544,13 @@ static void editor_escape_key(line_editor *ed, const char *params, char final,
     switch (final) {
     case 'A':
         if (ed->menu.open) {
-            if (ed->menu.selected > 0) {
-                ed->menu.selected--;
+            /* First press highlights the last entry, like a dropdown. */
+            if (!ed->menu.moved) {
+                ed->menu.selected = ed->menu.count - 1;
                 ed->menu.moved = true;
+                editor_menu_repaint(ed);
+            } else if (ed->menu.selected > 0) {
+                ed->menu.selected--;
                 editor_menu_repaint(ed);
             }
         } else {
@@ -3502,9 +3559,13 @@ static void editor_escape_key(line_editor *ed, const char *params, char final,
         break;
     case 'B':
         if (ed->menu.open) {
-            if (ed->menu.selected + 1 < ed->menu.count) {
-                ed->menu.selected++;
+            /* First press highlights the first entry. */
+            if (!ed->menu.moved) {
+                ed->menu.selected = 0;
                 ed->menu.moved = true;
+                editor_menu_repaint(ed);
+            } else if (ed->menu.selected + 1 < ed->menu.count) {
+                ed->menu.selected++;
                 editor_menu_repaint(ed);
             }
         } else {
@@ -3670,6 +3731,13 @@ static edit_action editor_feed(line_editor *ed, const char *prompt,
             editor_menu_complete(ed, prompt);
         else
             editor_complete(ed, prompt);
+        return EDIT_NONE;
+    }
+    /* Space takes the highlighted entry too (fish does the same), so the
+     * selection lands in the line without running anything. A space with
+     * no list is just a space. */
+    if (byte == ' ' && ed->menu.open) {
+        editor_menu_complete(ed, prompt);
         return EDIT_NONE;
     }
 
@@ -4141,13 +4209,18 @@ int rice_router_run(rice_console *console, bool banner)
             break;
         if (len == 0)
             continue;
-        if (router_history_add(line, (size_t)len))
-            history_append(line, (size_t)len);
         usage_record(line, (size_t)len);
 
         {
             int code = dispatch(&out, line);
+            bool ok = code == 0;
 
+            /* Failed lines stay recallable (Up/Down) but are marked so they
+             * are never suggested again. */
+            if (code != RICE_ROUTER_EXIT) {
+                if (router_history_add(line, (size_t)len, ok))
+                    history_append(line, (size_t)len, ok);
+            }
             if (code == RICE_ROUTER_EXIT)
                 break;
             if (code > 0)
@@ -4156,7 +4229,10 @@ int rice_router_run(rice_console *console, bool banner)
     }
 
     session_close();
-    sink_write(&out, "\r\n");
+    /* The submitted line already ended with a newline; only finish the row
+     * when something was printed without one. */
+    if (rice_console_column(console) > 0)
+        sink_write(&out, "\r\n");
     /* The wrappers move the caller's shell; a direct run only gets the
      * hint. Never start a nested shell: `exit` must exit. */
     if (!report_cwd_for_wrapper())

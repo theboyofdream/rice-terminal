@@ -9,6 +9,13 @@ directories; Enter changes into one, Tab completes it, Esc closes it).
 Not started: behavior learning, documentation search, fuzzy matching;
 SQLite storage is excluded.
 
+## Next
+
+- Command dropdown at the prompt, like the directory one: matching
+  executables from the PATH trie (plus router builtins) listed under the
+  line, ranked by usage, with Up/Down/Tab/Esc and Enter running the
+  selection.
+
 ## Goal
 
 Build a lightweight, offline-first completion engine that provides
@@ -160,9 +167,8 @@ coupling completion logic to execution.
 
 ## Open decisions
 
-- SQLite is not compiled into rice (decision: 2026-12-22). If persistence
-  ever needs it, use a prebuilt/system sqlite3 instead of vendoring the
-  amalgamation; until then the index and history stay in memory or in plain
-  files.
+- SQLite was tried and removed (2026-12-22): the amalgamation cost about
+  710 KiB of binary for two small counters. State stays in plain files
+  under `config\`, the index in memory.
 - Where command metadata is extracted from (`where`, PATH scan, per-command
   `--help` probes) and how aggressively it runs at startup.

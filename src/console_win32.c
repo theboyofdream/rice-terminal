@@ -286,14 +286,19 @@ bool rice_console_position(rice_console *console, int *col, int *row)
 
 void rice_console_close(rice_console *console)
 {
-    static const char reset[] = "\x1b[0m\x1b[?25h\x1b[?1049l\r\n";
+    static const char reset[] = "\x1b[0m\x1b[?25h\x1b[?1049l";
 
     if (!console)
         return;
 
-    /* Escape sequences belong to a terminal, not to a redirected pipe. */
-    if (console->out_is_console)
+    /* Escape sequences belong to a terminal, not to a redirected pipe. The
+     * final newline only when the cursor is mid-row: the router's prompt
+     * already ended its line, and an extra blank line per exit adds up. */
+    if (console->out_is_console) {
         rice_console_write(console, reset, sizeof(reset) - 1);
+        if (rice_console_column(console) > 0)
+            rice_console_write(console, "\r\n", 2);
+    }
     SetConsoleMode(console->in, console->in_mode);
     if (console->out_is_console)
         SetConsoleMode(console->out, console->out_mode);

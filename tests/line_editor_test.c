@@ -541,10 +541,10 @@ int main(void)
 
     /* inline history suggestions: ghost text is accepted into the buffer
      * by Right at the end of the line, and only then */
-    router_history_add("echo hello", 10);
+    router_history_add("echo hello", 10, true);
     run("ghost accepted by right", "ec\x1b[C\r", "echo hello", 0);
     run("enter keeps the typed line", "ec\r", "ec", 0);
-    router_history_add("Echo World", 10);
+    router_history_add("Echo World", 10, true);
     run("ghost: newest match, disk casing", "ec\x1b[C\r", "echo World", 0);
     {
         char longline[120];
@@ -552,17 +552,17 @@ int main(void)
 
         memset(longline, 'z', 100);
         longline[100] = 0;
-        router_history_add(longline, 100);
+        router_history_add(longline, 100, true);
         run("ghost suppressed when too wide", "zz\x1b[C\r", "zz", 0);
 
         char overlong[1100];
 
         memset(overlong, 'o', sizeof(overlong) - 1);
         overlong[sizeof(overlong) - 1] = 0;
-        router_history_add("dup", 3);
-        router_history_add("dup", 3);
-        router_history_add("   ", 3);
-        router_history_add(overlong, sizeof(overlong) - 1);
+        router_history_add("dup", 3, true);
+        router_history_add("dup", 3, true);
+        router_history_add("   ", 3, true);
+        router_history_add(overlong, sizeof(overlong) - 1, true);
         if ((int)router_history_count != before + 2) {
             printf("FAIL %-44s count %d want %d\n", "history skips dup/blank",
                    (int)router_history_count, before + 2);
@@ -710,6 +710,11 @@ int main(void)
         usage_loaded = false;
         usage_count = 0;
         usage_seq = 0;
+        _snwprintf(dir, RICE_ARRAY_LEN(dir), L"%s\\rice\\config", tmp);
+        dir[RICE_ARRAY_LEN(dir) - 1] = 0;
+        _snwprintf(path, RICE_ARRAY_LEN(path), L"%s\\usage", dir);
+        path[RICE_ARRAY_LEN(path) - 1] = 0;
+        DeleteFileW(path); /* start from nothing, even after an earlier run */
         usage_record("faketool arg", 12);
         usage_record("faketool", 8);
         usage_loaded = false;
@@ -724,10 +729,6 @@ int main(void)
         } else {
             printf("ok   %-44s\n", "usage file round-trip");
         }
-        _snwprintf(dir, RICE_ARRAY_LEN(dir), L"%s\\rice\\config", tmp);
-        dir[RICE_ARRAY_LEN(dir) - 1] = 0;
-        _snwprintf(path, RICE_ARRAY_LEN(path), L"%s\\usage", dir);
-        path[RICE_ARRAY_LEN(path) - 1] = 0;
         DeleteFileW(path);
         RemoveDirectoryW(dir);
         _snwprintf(dir, RICE_ARRAY_LEN(dir), L"%s\\rice", tmp);
@@ -792,9 +793,17 @@ int main(void)
         enter(L"");
         menu_case("prefix still uses the selection", "menu\\b\r", "", L"beta");
         enter(L"");
-        menu_case("down selects the next entry", "menu\\\x1b[B\r", "", L"beta");
+        menu_case("down down selects the second", "menu\\\x1b[B\x1b[B\r", "",
+                  L"beta");
         enter(L"");
         menu_case("tab completes the selection", "menu\\a\t\r", "", L"alpha");
+        enter(L"");
+        /* space accepts the selection and is not typed itself */
+        menu_case("space completes the selection", "menu\\a b\r",
+                  "menu\\alpha\\b", L"rice-tab-harness");
+        enter(L"");
+        menu_case("space is a space with no list", "ab cd\r", "ab cd",
+                  L"rice-tab-harness");
         enter(L"");
         /* without Esc this would have navigated into beta */
         menu_case("esc closes the list", "menu\\b\x1b\r", "menu\\b",
@@ -869,7 +878,8 @@ int main(void)
 
         /* Walking past the visible rows scrolls the window: the last drawn
          * row is the selection, not a stale early entry. */
-        read_one("many\\\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B",
+        read_one("many\\\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B"
+                 "\x1b[B\x1b[B",
                  0, line, sizeof(line));
         {
             const char *at = NULL;
@@ -886,6 +896,28 @@ int main(void)
             } else {
                 printf("ok   %-44s\n", "menu scrolls with the selection");
             }
+        }
+
+        read_one("menu\\", 0, line, sizeof(line));
+        if (strstr(captured, "\x1b[7m")) {
+            printf("FAIL %-44s\n", "no automatic highlight");
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "no automatic highlight");
+        }
+        read_one("menu\\\x1b[B", 0, line, sizeof(line));
+        if (!strstr(captured, "\x1b[7m  alpha")) {
+            printf("FAIL %-44s\n", "first down highlights the first");
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "first down highlights the first");
+        }
+        read_one("menu\\\x1b[A", 0, line, sizeof(line));
+        if (!strstr(captured, "\x1b[7m  beta")) {
+            printf("FAIL %-44s\n", "first up highlights the last");
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "first up highlights the last");
         }
 
         read_one("menu\\b\r", 0, line, sizeof(line));
@@ -909,9 +941,86 @@ int main(void)
     /* Esc layers: ghost first, then clear the line like cmd */
     {
         router_history_count = 0;
-        router_history_add("Get-Date", 8);
+        router_history_add("Get-Date", 8, true);
         run("esc clears the line", "abc\x1b\r", "", 0);
         run("esc clears after the ghost", "Get\x1bx\x1b\r", "", 0);
+        read_one("Get", 0, line, sizeof(line));
+        if (!strstr(captured, "\x1b[90m-Date") || strstr(captured, "\x1b[2m")) {
+            printf("FAIL %-44s\n", "ghost drawn gray");
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "ghost drawn gray");
+        }
+    }
+
+    /* failed commands are recalled but never suggested */
+    {
+        router_history_count = 0;
+        router_history_add("broken --flag", 13, false);
+        run("failed command is not suggested", "bro\x1b[C\r", "bro", 0);
+        run("failed command is still recalled", "\x1b[A\r", "broken --flag", 0);
+    }
+
+    /* and the failed marker survives the history file */
+    {
+        wchar_t save[1024];
+        wchar_t tmp[MAX_PATH];
+        wchar_t history_root[1024];
+        wchar_t dir[1024];
+        wchar_t path[1024];
+        DWORD got = GetEnvironmentVariableW(L"LOCALAPPDATA", save,
+                                            RICE_ARRAY_LEN(save));
+        char suffix[64];
+
+        GetTempPathW(MAX_PATH, tmp);
+        _snwprintf(history_root, RICE_ARRAY_LEN(history_root),
+                   L"%srice-history-test", tmp);
+        history_root[RICE_ARRAY_LEN(history_root) - 1] = 0;
+        _snwprintf(dir, RICE_ARRAY_LEN(dir), L"%s\\rice\\config",
+                   history_root);
+        dir[RICE_ARRAY_LEN(dir) - 1] = 0;
+        SHCreateDirectoryExW(NULL, dir, NULL);
+        _snwprintf(path, RICE_ARRAY_LEN(path), L"%s\\history", dir);
+        path[RICE_ARRAY_LEN(path) - 1] = 0;
+        DeleteFileW(path); /* start from nothing, even after an earlier run */
+        SetEnvironmentVariableW(L"LOCALAPPDATA", history_root);
+        router_history_count = 0;
+        history_loaded = false;
+        history_bytes = 0;
+        router_history_add("good one", 8, true);
+        history_append("good one", 8, true);
+        router_history_add("bad one", 7, false);
+        history_append("bad one", 7, false);
+        router_history_count = 0;
+        history_loaded = false;
+        history_load();
+        if (router_history_count != 2 || router_history_failed[0] ||
+            !router_history_failed[1] ||
+            router_history_suggest("bad", 3, suffix, sizeof(suffix)) != 0 ||
+            router_history_suggest("good", 4, suffix, sizeof(suffix)) == 0) {
+            printf("FAIL %-44s count %d\n", "failed marker in history file",
+                   (int)router_history_count);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "failed marker in history file");
+        }
+        if (got)
+            SetEnvironmentVariableW(L"LOCALAPPDATA", save);
+        else
+            SetEnvironmentVariableW(L"LOCALAPPDATA", NULL);
+        DeleteFileW(path);
+        RemoveDirectoryW(dir);
+        {
+            wchar_t sub[1024];
+
+            _snwprintf(sub, RICE_ARRAY_LEN(sub), L"%s\\rice", history_root);
+            sub[RICE_ARRAY_LEN(sub) - 1] = 0;
+            RemoveDirectoryW(sub);
+        }
+        RemoveDirectoryW(history_root);
+        router_history_count = 0;
+        history_loaded = false;
+        history_bytes = 0;
     }
 
     /* shell wrapper contract: the final directory is reported to a file */

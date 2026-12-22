@@ -667,6 +667,21 @@ static const char *const interactive_programs[] = {
     "k9s", "lazydocker", "btm",
 };
 
+/* A command with no pipes or redirection only prints: giving it the real
+ * terminal costs nothing rice needs and gains progress bars, colours,
+ * pagers and prompts (git push, npm, ping...). Anything with shell
+ * operators keeps the piped path. Conservative on purpose: '^' is cmd's
+ * escape character, so it counts as an operator too. */
+static bool simple_command(const char *line)
+{
+    const char *p;
+
+    for (p = line; *p; p++)
+        if (*p == '|' || *p == '>' || *p == '<' || *p == '&' || *p == '^')
+            return false;
+    return true;
+}
+
 /* First word of the line, minus quotes, directories and a trailing .exe. */
 static bool is_interactive_program(const char *line)
 {
@@ -1729,7 +1744,8 @@ static int execute(sink *out, const char *line, shell_kind kind, bool force_tty)
      * the stream instead: UTF-8 from node and friends, OEM from cmd itself. */
     codepage = kind == SHELL_PWSH ? CP_UTF8 : GetConsoleOutputCP();
 
-    if (out->tty && (force_tty || is_interactive_program(line))) {
+    if (out->tty && (force_tty || is_interactive_program(line) ||
+                     (out->console && simple_command(line)))) {
         if (out->console)
             code = run_attached(out, command_line);
         else if (out->io)

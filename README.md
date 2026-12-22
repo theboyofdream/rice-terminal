@@ -93,6 +93,12 @@ most recent entry that extends the line is shown after the cursor as dim
 ghost text: Right at the end of the line accepts it, Esc dismisses it. `-x`
 keeps the host terminal's own line editing.
 
+At the prompt, a command with no pipes or redirection runs attached to the
+terminal, so progress bars, colours, pagers and password prompts render as
+in a normal console; `a | b`, `> file` and friends keep the captured path.
+REPLs and other interactive programs (node, ssh, vim, less...) are always
+attached.
+
 On exit, if `cd` moved the working directory, rice prints the line that
 applies it (`cd /d` for cmd, `Set-Location` for PowerShell, told from the
 process tree); it never starts a nested shell. The installed wrappers do

@@ -1,9 +1,11 @@
 # Completion engine plan
 
-Status (2026-12-22): plan recorded. Landed so far: filesystem/directory Tab
-completion, inline history suggestions, Up/Down history recall, persisted
-session history. Not started: SQLite storage, trie indexes, ranking engine,
-behavior learning, documentation search, fuzzy matching.
+Status (2026-12-22): plan recorded, Phase 1 and the core of Phase 2 done.
+Landed: filesystem/directory Tab completion, executable completion from
+PATH, inline history suggestions, Up/Down history recall, persisted session
+history, in-memory trie command index, usage statistics and ranked
+candidates. Not started: behavior learning, documentation search, fuzzy
+matching, dropdown menu; SQLite storage is excluded.
 
 ## Goal
 

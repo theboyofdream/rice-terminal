@@ -99,6 +99,19 @@ static bool utf8_from_wide_buf(const wchar_t *text, char *dst, size_t cap)
     return WideCharToMultiByte(CP_UTF8, 0, text, -1, dst, (int)cap, NULL, NULL) > 0;
 }
 
+/* Same, for a counted range (no NUL needed at text[len]). */
+static bool utf8_from_wide_range(const wchar_t *text, size_t len, char *dst,
+                                 size_t cap)
+{
+    int bytes = WideCharToMultiByte(CP_UTF8, 0, text, (int)len, dst,
+                                    (int)cap - 1, NULL, NULL);
+
+    if (bytes <= 0)
+        return false;
+    dst[bytes] = 0;
+    return true;
+}
+
 /* ------------------------------------------------------------------ */
 /* output                                                             */
 /* ------------------------------------------------------------------ */
@@ -2018,6 +2031,7 @@ static bool is_drive_change(const char *line)
 typedef struct {
     wchar_t *name;
     bool is_dir;
+    unsigned long long score; /* ranking weight, filled before sorting */
 } path_match;
 
 typedef struct {
@@ -2449,32 +2463,164 @@ static size_t editor_word_right(const line_editor *ed)
     return pos;
 }
 
-static int path_match_cmp(const void *a, const void *b)
-{
-    const path_match *ma = a;
-    const path_match *mb = b;
+#define RICE_COMPLETE_MAX 200
+#define RICE_TRIE_MAX 4096
+#define RICE_USAGE_MAX 256
 
-    return _wcsicmp(ma->name, mb->name);
+/* Adds one candidate, growing the list. False when full or out of memory. */
+static bool match_add(path_match **matches, size_t *count, size_t *cap,
+                      const wchar_t *name, bool is_dir)
+{
+    size_t len = wcslen(name) + 1;
+    wchar_t *copy;
+
+    if (*count >= RICE_COMPLETE_MAX)
+        return false;
+    if (*count == *cap) {
+        size_t new_cap = *cap ? *cap * 2 : 16;
+        path_match *grown = realloc(*matches, new_cap * sizeof(*grown));
+
+        if (!grown)
+            return false;
+        *matches = grown;
+        *cap = new_cap;
+    }
+    copy = malloc(len * sizeof(*copy));
+    if (!copy)
+        return false;
+    memcpy(copy, name, len * sizeof(*copy));
+    (*matches)[*count].name = copy;
+    (*matches)[*count].is_dir = is_dir;
+    (*matches)[*count].score = 0;
+    (*count)++;
+    return true;
 }
 
-/* Executables from PATH whose name starts with `leaf`, extension dropped:
- * cmd resolves clang.exe for clang, and the same name in several PATH
- * directories is listed once. Appends to the match list and returns the
- * new count. */
-#define RICE_COMPLETE_MAX 200
+/* ---------------------------------------------------------------- */
+/* command index: PATH executables in a trie                         */
+/* ---------------------------------------------------------------- */
 
-static size_t path_command_matches(path_match **matches, size_t count,
-                                  size_t *cap, const wchar_t *leaf,
-                                  size_t leaf_len)
+/* Compact trie: nodes in one array, children as a linked list. The command
+ * vocabulary is small (a few hundred names), so a linear child search per
+ * character is cheaper than any hash or map structure. */
+typedef struct {
+    int first_child;
+    int next_sibling;
+    int word; /* index into trie_words, -1 for inner nodes */
+    char ch;
+    bool terminal;
+} trie_node;
+
+/* Edges hold folded (lowercase) characters so lookup is case-insensitive
+   like the command shell, while trie_words keeps the name as found on
+   disk for insertion. */
+#define RICE_TRIE_WORDS 1024
+
+static trie_node trie[RICE_TRIE_MAX];
+static char trie_words[RICE_TRIE_WORDS][64];
+static size_t trie_word_count;
+static int trie_nodes;
+static bool trie_built;
+
+static void trie_reset(void)
+{
+    trie_nodes = 1;
+    trie_word_count = 0;
+    trie[0].first_child = -1;
+    trie[0].next_sibling = -1;
+    trie[0].word = -1;
+    trie[0].ch = 0;
+    trie[0].terminal = false;
+}
+
+static bool trie_insert(const char *word)
+{
+    int node = 0;
+    const char *text = word;
+
+    for (; *word; word++) {
+        char ch = (char)tolower((unsigned char)*word);
+        int child = trie[node].first_child;
+
+        while (child >= 0 && trie[child].ch != ch)
+            child = trie[child].next_sibling;
+        if (child < 0) {
+            if (trie_nodes >= RICE_TRIE_MAX)
+                return false;
+            child = trie_nodes++;
+            trie[child].first_child = -1;
+            trie[child].next_sibling = trie[node].first_child;
+            trie[child].word = -1;
+            trie[child].ch = ch;
+            trie[child].terminal = false;
+            trie[node].first_child = child;
+        }
+        node = child;
+    }
+    if (!trie[node].terminal) {
+        if (trie_word_count >= RICE_TRIE_WORDS)
+            return false;
+        strncpy(trie_words[trie_word_count], text,
+                sizeof(trie_words[0]) - 1);
+        trie_words[trie_word_count][sizeof(trie_words[0]) - 1] = 0;
+        trie[node].terminal = true;
+        trie[node].word = (int)trie_word_count++;
+    }
+    return true;
+}
+
+static int trie_walk(const char *prefix)
+{
+    int node = 0;
+
+    for (; *prefix; prefix++) {
+        char ch = (char)tolower((unsigned char)*prefix);
+        int child = trie[node].first_child;
+
+        while (child >= 0 && trie[child].ch != ch)
+            child = trie[child].next_sibling;
+        if (child < 0)
+            return -1;
+        node = child;
+    }
+    return node;
+}
+
+/* Appends every name under `node`. */
+static size_t trie_collect(path_match **matches, size_t count, size_t *cap,
+                           int node)
+{
+    int child;
+
+    if (trie[node].terminal && trie[node].word >= 0) {
+        wchar_t wide[256];
+
+        wide_from_utf8_buf(trie_words[trie[node].word], wide,
+                           RICE_ARRAY_LEN(wide));
+        if (wide[0])
+            match_add(matches, &count, cap, wide, false);
+    }
+    for (child = trie[node].first_child; child >= 0;
+         child = trie[child].next_sibling)
+        count = trie_collect(matches, count, cap, child);
+    return count;
+}
+
+/* Indexes PATH once per process: executables, extension dropped (cmd
+ * resolves clang.exe for clang), each name once. */
+static void command_index_build(void)
 {
     static const wchar_t *const extensions[] = { L".exe", L".cmd", L".bat",
                                                  L".com" };
     wchar_t path[32768];
     wchar_t *dir;
 
-    (void)leaf_len;
+    if (trie_built)
+        return;
+    trie_built = true;
+    trie_reset();
     if (!GetEnvironmentVariableW(L"PATH", path, RICE_ARRAY_LEN(path)))
-        return count;
+        return;
     dir = path;
     for (;;) {
         wchar_t *semi = wcschr(dir, L';');
@@ -2485,76 +2631,222 @@ static size_t path_command_matches(path_match **matches, size_t count,
         if (semi)
             *semi = 0;
         if (dir[0]) {
-            _snwprintf(pattern, RICE_ARRAY_LEN(pattern), L"%s\\%s*", dir, leaf);
+            _snwprintf(pattern, RICE_ARRAY_LEN(pattern), L"%s\\*", dir);
             pattern[RICE_ARRAY_LEN(pattern) - 1] = 0;
             find = FindFirstFileW(pattern, &data);
             if (find != INVALID_HANDLE_VALUE) {
                 do {
-                    wchar_t name[256];
+                    char name[256];
                     size_t name_len;
+                    size_t strip;
                     size_t e;
-                    size_t k;
-                    bool known = false;
-                    bool duplicate = false;
 
-                    if (count >= RICE_COMPLETE_MAX)
-                        break;
                     if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
                         continue;
                     name_len = wcslen(data.cFileName);
-                    if (name_len >= RICE_ARRAY_LEN(name))
-                        continue;
-                    memcpy(name, data.cFileName, (name_len + 1) * sizeof(*name));
+                    strip = name_len;
                     for (e = 0; e < RICE_ARRAY_LEN(extensions); e++) {
                         size_t ext_len = wcslen(extensions[e]);
 
                         if (name_len > ext_len &&
-                            _wcsicmp(name + name_len - ext_len,
+                            _wcsicmp(data.cFileName + name_len - ext_len,
                                      extensions[e]) == 0) {
-                            name[name_len - ext_len] = 0;
-                            known = true;
+                            strip = name_len - ext_len;
                             break;
                         }
                     }
-                    if (!known)
+                    if (strip == name_len || strip == 0)
                         continue;
-                    for (k = 0; k < count; k++)
-                        if (_wcsicmp((*matches)[k].name, name) == 0) {
-                            duplicate = true;
-                            break;
-                        }
-                    if (duplicate)
+                    if (!utf8_from_wide_range(data.cFileName, strip, name,
+                                              sizeof(name)))
                         continue;
-                    if (count == *cap) {
-                        size_t new_cap = *cap ? *cap * 2 : 16;
-                        path_match *grown =
-                            realloc(*matches, new_cap * sizeof(*grown));
-
-                        if (!grown)
-                            break;
-                        *matches = grown;
-                        *cap = new_cap;
-                    }
-                    {
-                        size_t copy_len = wcslen(name) + 1;
-                        wchar_t *copy = malloc(copy_len * sizeof(*copy));
-
-                        if (!copy)
-                            break;
-                        memcpy(copy, name, copy_len * sizeof(*copy));
-                        (*matches)[count].name = copy;
-                        (*matches)[count].is_dir = false;
-                        count++;
-                    }
+                    if (!trie_insert(name))
+                        break;
                 } while (FindNextFileW(find, &data));
                 FindClose(find);
             }
         }
-        if (!semi || count >= RICE_COMPLETE_MAX)
+        if (!semi)
             break;
         dir = semi + 1;
     }
-    return count;
+}
+
+static size_t path_command_matches(path_match **matches, size_t count,
+                                  size_t *cap, const wchar_t *leaf,
+                                  size_t leaf_len)
+{
+    char prefix[RICE_ROUTER_HISTORY_LINE];
+    int node;
+
+    command_index_build();
+    if (!utf8_from_wide_range(leaf, leaf_len, prefix, sizeof(prefix)))
+        return count;
+    node = trie_walk(prefix);
+    if (node < 0)
+        return count;
+    return trie_collect(matches, count, cap, node);
+}
+
+/* ---------------------------------------------------------------- */
+/* usage statistics and ranking                                     */
+/* ---------------------------------------------------------------- */
+
+/* Persisted next to the history, one command per line:
+ *   <count> <sequence> <name>
+ * `sequence` grows on every use, so a bigger number is more recent. */
+typedef struct {
+    char name[64];
+    unsigned count;
+    unsigned seq;
+} usage_entry;
+
+static usage_entry usage[RICE_USAGE_MAX];
+static size_t usage_count;
+static unsigned usage_seq;
+static bool usage_loaded;
+
+static bool usage_file_path(wchar_t *out, size_t cap)
+{
+    wchar_t dir[1024];
+
+    if (!config_dir_path(dir, RICE_ARRAY_LEN(dir)))
+        return false;
+    _snwprintf(out, cap, L"%s\\usage", dir);
+    out[cap - 1] = 0;
+    return true;
+}
+
+static usage_entry *usage_find(const char *name)
+{
+    size_t i;
+
+    for (i = 0; i < usage_count; i++)
+        if (_stricmp(usage[i].name, name) == 0)
+            return &usage[i];
+    return NULL;
+}
+
+static void usage_save(void)
+{
+    wchar_t dir[1024];
+    wchar_t path[1024];
+    FILE *file;
+    size_t i;
+
+    if (!config_dir_path(dir, RICE_ARRAY_LEN(dir)) ||
+        !usage_file_path(path, RICE_ARRAY_LEN(path)))
+        return;
+    SHCreateDirectoryExW(NULL, dir, NULL);
+    file = _wfopen(path, L"wb");
+    if (!file)
+        return;
+    for (i = 0; i < usage_count; i++)
+        fprintf(file, "%u %u %s\n", usage[i].count, usage[i].seq,
+                usage[i].name);
+    fclose(file);
+}
+
+static void usage_load(void)
+{
+    wchar_t path[1024];
+    FILE *file;
+    char line[128];
+
+    if (usage_loaded)
+        return;
+    usage_loaded = true;
+    if (!usage_file_path(path, RICE_ARRAY_LEN(path)))
+        return;
+    file = _wfopen(path, L"rb");
+    if (!file)
+        return;
+    while (fgets(line, sizeof(line), file)) {
+        unsigned count, seq;
+        char name[64];
+
+        if (sscanf(line, "%u %u %63s", &count, &seq, name) != 3)
+            continue;
+        if (usage_count < RICE_USAGE_MAX) {
+            usage_entry *entry = &usage[usage_count++];
+
+            strcpy(entry->name, name);
+            entry->count = count;
+            entry->seq = seq;
+            if (seq > usage_seq)
+                usage_seq = seq;
+        }
+    }
+    fclose(file);
+}
+
+/* Counts the command word of an executed line. */
+static void usage_record(const char *line, size_t len)
+{
+    size_t word = 0;
+    char name[64];
+    usage_entry *entry;
+
+    while (word < len && line[word] != ' ' && line[word] != '\t')
+        word++;
+    if (word == 0 || word >= sizeof(name))
+        return;
+    memcpy(name, line, word);
+    name[word] = 0;
+    entry = usage_find(name);
+    if (!entry) {
+        if (usage_count == RICE_USAGE_MAX) {
+            memmove(&usage[0], &usage[1], (RICE_USAGE_MAX - 1) * sizeof(*usage));
+            usage_count--;
+        }
+        entry = &usage[usage_count++];
+        strcpy(entry->name, name);
+        entry->count = 0;
+        entry->seq = 0;
+    }
+    entry->count++;
+    entry->seq = ++usage_seq;
+    usage_save();
+}
+
+static size_t rank_prefix_len;
+
+/* Exact name first, then how often and how recently a command was used. */
+static unsigned long long match_score(const wchar_t *name)
+{
+    unsigned long long score = 0;
+    size_t len = wcslen(name);
+    char utf8[64];
+
+    if (len == rank_prefix_len)
+        score += 1ULL << 62;
+    if (utf8_from_wide_range(name, len, utf8, sizeof(utf8))) {
+        const usage_entry *entry = usage_find(utf8);
+
+        if (entry)
+            score += ((unsigned long long)entry->count << 32) + entry->seq;
+    }
+    return score;
+}
+
+static int ranked_cmp(const void *a, const void *b)
+{
+    const path_match *ma = a;
+    const path_match *mb = b;
+
+    if (ma->score != mb->score)
+        return ma->score < mb->score ? 1 : -1;
+    return _wcsicmp(ma->name, mb->name);
+}
+
+static void rank_matches(path_match *matches, size_t count, size_t prefix_len)
+{
+    size_t i;
+
+    rank_prefix_len = prefix_len;
+    for (i = 0; i < count; i++)
+        matches[i].score = match_score(matches[i].name);
+    qsort(matches, count, sizeof(*matches), ranked_cmp);
 }
 
 static void editor_complete(line_editor *ed, const char *prompt)
@@ -2611,28 +2903,10 @@ static void editor_complete(line_editor *ed, const char *prompt)
             if (leaf_len &&
                 _wcsnicmp(data.cFileName, leaf, leaf_len) != 0)
                 continue;
-            if (count == cap) {
-                size_t new_cap = cap ? cap * 2 : 16;
-                path_match *grown =
-                    realloc(matches, new_cap * sizeof(*matches));
-
-                if (!grown)
-                    break;
-                matches = grown;
-                cap = new_cap;
-            }
-            {
-                size_t name_len = wcslen(data.cFileName) + 1;
-                wchar_t *name = malloc(name_len * sizeof(*name));
-
-                if (!name)
-                    break;
-                memcpy(name, data.cFileName, name_len * sizeof(*name));
-                matches[count].name = name;
-                matches[count].is_dir =
-                    (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                count++;
-            }
+            if (!match_add(&matches, &count, &cap, data.cFileName,
+                           (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) !=
+                               0))
+                break;
         } while (FindNextFileW(find, &data));
         FindClose(find);
     }
@@ -2678,7 +2952,7 @@ static void editor_complete(line_editor *ed, const char *prompt)
         return;
     }
 
-    qsort(matches, count, sizeof(*matches), path_match_cmp);
+    rank_matches(matches, count, leaf_len);
     {
         size_t lcp = wcslen(matches[0].name);
         size_t m;
@@ -3399,6 +3673,7 @@ int rice_router_run(rice_console *console, bool banner)
     if (!GetCurrentDirectoryW(RICE_ARRAY_LEN(start_cwd), start_cwd))
         start_cwd[0] = 0;
     history_load();
+    usage_load();
     SetConsoleCtrlHandler(router_ctrl_handler, TRUE);
     if (banner)
         sink_printf(&out,
@@ -3420,6 +3695,7 @@ int rice_router_run(rice_console *console, bool banner)
             continue;
         if (router_history_add(line, (size_t)len))
             history_append(line, (size_t)len);
+        usage_record(line, (size_t)len);
 
         {
             int code = dispatch(&out, line);

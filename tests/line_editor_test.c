@@ -365,6 +365,9 @@ int main(void)
     static const char *const pasted[] = { "one", "two", "three" };
     char big[5002];
     char line[4096];
+    wchar_t saved_path[32768];
+    wchar_t cmd_dir[MAX_PATH];
+    DWORD saved_path_got;
     int n;
 
     fixture();
@@ -409,7 +412,15 @@ int main(void)
     run("split utf-8 insert", "a\xc3\xa9\r", "a\xc3\xa9", 1);
     run("utf-8 backspace", "a\xc3\xa9\x7f\r", "a", 0);
 
-    /* completion */
+    /* completion, with a controlled PATH: the real one has executables
+     * that would join the candidate lists */
+    _snwprintf(cmd_dir, RICE_ARRAY_LEN(cmd_dir), L"%s\\commands", root);
+    cmd_dir[RICE_ARRAY_LEN(cmd_dir) - 1] = 0;
+    CreateDirectoryW(cmd_dir, NULL);
+    saved_path_got = GetEnvironmentVariableW(L"PATH", saved_path,
+                                             RICE_ARRAY_LEN(saved_path));
+    SetEnvironmentVariableW(L"PATH", cmd_dir);
+
     run("unique file completion", "vi LI\t\r", "vi LICENSE", 0);
     run("multi longest prefix", "vi LI\t\t\r", "vi LICENSE", 0);
     enter(L"dirs");
@@ -417,6 +428,37 @@ int main(void)
     enter(L"unique");
     run("no match keeps line", "vi zz\t\r", "vi zz", 0);
     run("completion keeps tail", "LI X\x1b[D\x1b[D\t\r", "LICENSE X", 0);
+
+    /* executable completion from PATH */
+    {
+        wchar_t p[MAX_PATH];
+
+        _snwprintf(p, RICE_ARRAY_LEN(p), L"%s\\fakeone.exe", cmd_dir);
+        p[RICE_ARRAY_LEN(p) - 1] = 0;
+        touch(p);
+        _snwprintf(p, RICE_ARRAY_LEN(p), L"%s\\faketwo.exe", cmd_dir);
+        p[RICE_ARRAY_LEN(p) - 1] = 0;
+        touch(p);
+        _snwprintf(p, RICE_ARRAY_LEN(p), L"%s\\faketwo.cmd", cmd_dir);
+        p[RICE_ARRAY_LEN(p) - 1] = 0;
+        touch(p);
+        _snwprintf(p, RICE_ARRAY_LEN(p), L"%s\\FakeThree.EXE", cmd_dir);
+        p[RICE_ARRAY_LEN(p) - 1] = 0;
+        touch(p);
+        _snwprintf(p, RICE_ARRAY_LEN(p), L"%s\\notes.txt", cmd_dir);
+        p[RICE_ARRAY_LEN(p) - 1] = 0;
+        touch(p);
+    }
+    /* the index is built once per process; the fixture appeared later */
+    trie_built = false;
+    run("command completion unique", "fakeo\t\r", "fakeone", 0);
+    run("command completion dedupes", "faketw\t\r", "faketwo", 0);
+    run("command completion disk casing", "faketh\t\r", "FakeThree", 0);
+    run("non-executable is skipped", "not\t\r", "not", 0);
+    if (saved_path_got)
+        SetEnvironmentVariableW(L"PATH", saved_path);
+    else
+        SetEnvironmentVariableW(L"PATH", NULL);
 
     /* inline history suggestions: ghost text is accepted into the buffer
      * by Right at the end of the line, and only then */
@@ -508,6 +550,117 @@ int main(void)
         failures++;
     } else {
         printf("ok   %-44s %d bytes\n", "long paste clamps", n);
+    }
+
+    /* Phase 2: trie prefix lookup, ranking and usage stats */
+    {
+        path_match *m = NULL;
+        size_t cap = 0;
+        size_t count;
+        size_t i;
+        bool seen[3] = { false, false, false };
+
+        trie_built = true; /* keep the PATH index out of this check */
+        trie_reset();
+        trie_insert("git");
+        trie_insert("grep");
+        trie_insert("go");
+        count = trie_collect(&m, 0, &cap, trie_walk("g"));
+        for (i = 0; i < count; i++) {
+            if (_wcsicmp(m[i].name, L"git") == 0)
+                seen[0] = true;
+            else if (_wcsicmp(m[i].name, L"grep") == 0)
+                seen[1] = true;
+            else if (_wcsicmp(m[i].name, L"go") == 0)
+                seen[2] = true;
+        }
+        if (count != 3 || !seen[0] || !seen[1] || !seen[2] ||
+            trie_walk("x") >= 0) {
+            printf("FAIL %-44s count %d\n", "trie prefix lookup", (int)count);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "trie prefix lookup");
+        }
+        for (i = 0; i < count; i++)
+            free(m[i].name);
+        free(m);
+
+        m = calloc(3, sizeof(*m));
+        m[0].name = _wcsdup(L"alpha");
+        m[1].name = _wcsdup(L"beta");
+        m[2].name = _wcsdup(L"gamma");
+        usage_count = 0;
+        usage_seq = 0;
+        strcpy(usage[usage_count].name, "beta");
+        usage[usage_count].count = 5;
+        usage[usage_count++].seq = 10;
+        strcpy(usage[usage_count].name, "alpha");
+        usage[usage_count].count = 1;
+        usage[usage_count++].seq = 11;
+        rank_matches(m, 3, 1);
+        if (wcscmp(m[0].name, L"beta") != 0 ||
+            wcscmp(m[1].name, L"alpha") != 0 ||
+            wcscmp(m[2].name, L"gamma") != 0) {
+            printf("FAIL %-44s order %ls %ls %ls\n", "ranking by usage", m[0].name,
+                   m[1].name, m[2].name);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "ranking by usage");
+        }
+        rank_matches(m, 3, 4); /* exact name beats usage */
+        if (wcscmp(m[0].name, L"beta") != 0) {
+            printf("FAIL %-44s first %ls\n", "ranking exact match", m[0].name);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "ranking exact match");
+        }
+        for (i = 0; i < 3; i++)
+            free(m[i].name);
+        free(m);
+    }
+    {
+        wchar_t save[1024];
+        wchar_t tmp[MAX_PATH];
+        wchar_t dir[1024];
+        wchar_t path[1024];
+        DWORD got = GetEnvironmentVariableW(L"LOCALAPPDATA", save,
+                                            RICE_ARRAY_LEN(save));
+
+        GetTempPathW(MAX_PATH, tmp);
+        SetEnvironmentVariableW(L"LOCALAPPDATA", tmp);
+        usage_loaded = false;
+        usage_count = 0;
+        usage_seq = 0;
+        usage_record("faketool arg", 12);
+        usage_record("faketool", 8);
+        usage_loaded = false;
+        usage_count = 0;
+        usage_seq = 0;
+        usage_load();
+        if (usage_count != 1 || usage[0].count != 2 ||
+            strcmp(usage[0].name, "faketool") != 0) {
+            printf("FAIL %-44s count %d\n", "usage file round-trip",
+                   (int)usage_count);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "usage file round-trip");
+        }
+        _snwprintf(dir, RICE_ARRAY_LEN(dir), L"%s\\rice\\config", tmp);
+        dir[RICE_ARRAY_LEN(dir) - 1] = 0;
+        _snwprintf(path, RICE_ARRAY_LEN(path), L"%s\\usage", dir);
+        path[RICE_ARRAY_LEN(path) - 1] = 0;
+        DeleteFileW(path);
+        RemoveDirectoryW(dir);
+        _snwprintf(dir, RICE_ARRAY_LEN(dir), L"%s\\rice", tmp);
+        dir[RICE_ARRAY_LEN(dir) - 1] = 0;
+        RemoveDirectoryW(dir);
+        if (got)
+            SetEnvironmentVariableW(L"LOCALAPPDATA", save);
+        else
+            SetEnvironmentVariableW(L"LOCALAPPDATA", NULL);
+        usage_loaded = false;
+        usage_count = 0;
+        usage_seq = 0;
     }
 
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "PASSED", failures,

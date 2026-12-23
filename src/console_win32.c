@@ -239,9 +239,12 @@ rice_console *rice_console_open(rice_console_mode mode, bool interactive)
             console->mode = RICE_CONSOLE_RAW;
         }
     } else {
+        /* QuickEdit stays as the window had it: mouse selection and
+         * right-click copy/paste are the console's clipboard, and rice
+         * does not use mouse events. */
         DWORD raw_in = in_mode & ~(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT |
                                    ENABLE_PROCESSED_INPUT | ENABLE_MOUSE_INPUT |
-                                   ENABLE_INSERT_MODE | ENABLE_QUICK_EDIT_MODE);
+                                   ENABLE_INSERT_MODE);
 
         raw_in |= ENABLE_EXTENDED_FLAGS;
         if (SetConsoleMode(in, raw_in | ENABLE_VIRTUAL_TERMINAL_INPUT)) {
@@ -353,4 +356,47 @@ bool rice_console_size(rice_console *console, int *cols, int *rows)
     *cols = info.srWindow.Right - info.srWindow.Left + 1;
     *rows = info.srWindow.Bottom - info.srWindow.Top + 1;
     return true;
+}
+
+int rice_console_ctrl_c_pending(rice_console *console)
+{
+    INPUT_RECORD records[32];
+    DWORD got = 0;
+    DWORD i;
+    int presses = 0;
+
+    if (!console ||
+        !PeekConsoleInputW(console->in, records,
+                           (DWORD)(sizeof(records) / sizeof(records[0])),
+                           &got))
+        return 0;
+    for (i = 0; i < got; i++) {
+        const KEY_EVENT_RECORD *key;
+
+        if (records[i].EventType != KEY_EVENT)
+            continue;
+        key = &records[i].Event.KeyEvent;
+        if (!key->bKeyDown)
+            continue;
+        /* A real console sets the key code and the ctrl state; ConPTY only
+         * synthesizes the ETX character. Either one is Ctrl+C. */
+        if (key->uChar.UnicodeChar != 0x03 &&
+            !(key->wVirtualKeyCode == 'C' &&
+              (key->dwControlKeyState &
+               (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED))))
+            continue;
+        presses++;
+    }
+    return presses;
+}
+
+bool rice_console_adopted(rice_console *console)
+{
+    return console && console->in_owned;
+}
+
+void rice_console_flush_input(rice_console *console)
+{
+    if (console && console->in)
+        FlushConsoleInputBuffer(console->in);
 }

@@ -55,4 +55,18 @@ int rice_console_column(rice_console *console);
  * console cannot be queried. */
 bool rice_console_position(rice_console *console, int *col, int *row);
 
+/* Ctrl+C key records waiting in the input buffer. They only land there
+ * when processed input is off, so Ctrl+C is a record and not an event.
+ * Peeks: the records stay in the buffer for the child. */
+int rice_console_ctrl_c_pending(rice_console *console);
+
+/* True when rice adopted CONIN$/CONOUT$ because its standard handles were
+ * pty handles, not the terminal itself (ConPTY). There Ctrl+C typed in the
+ * terminal only reaches the console as a raw record. */
+bool rice_console_adopted(rice_console *console);
+
+/* Drops whatever is waiting in the input buffer. Used after a forced
+ * Ctrl+C kill so the stale records do not cancel the next line. */
+void rice_console_flush_input(rice_console *console);
+
 #endif /* RICE_CONSOLE_H */

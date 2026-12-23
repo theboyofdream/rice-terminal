@@ -225,6 +225,9 @@ static void dump_screen(const char *name)
 void rice_console_suspend(rice_console *console) { (void)console; }
 void rice_console_resume(rice_console *console) { (void)console; }
 int rice_console_column(rice_console *console) { (void)console; return 0; }
+int rice_console_ctrl_c_pending(rice_console *console) { (void)console; return 0; }
+bool rice_console_adopted(rice_console *console) { (void)console; return false; }
+void rice_console_flush_input(rice_console *console) { (void)console; }
 rice_pty *rice_pty_spawn(const rice_pty_options *options)
 {
     (void)options;
@@ -447,6 +450,41 @@ static void enter(const wchar_t *sub)
     }
 }
 
+/* Spawns a child that outlives the call, arms the foreground guard for it,
+ * fires `presses` Ctrl+C events and reports whether it exited within
+ * `wait_ms`. */
+static bool foreground_exits(bool force, int presses, DWORD wait_ms)
+{
+    STARTUPINFOW startup;
+    PROCESS_INFORMATION child;
+    HANDLE job = NULL;
+    wchar_t cmdline[] = L"cmd.exe /d /c ping -n 5 127.0.0.1 >NUL";
+    bool exited;
+    int k;
+
+    ZeroMemory(&startup, sizeof(startup));
+    startup.cb = sizeof(startup);
+    ZeroMemory(&child, sizeof(child));
+    if (!CreateProcessW(NULL, cmdline, NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                        NULL, NULL, &startup, &child))
+        return false;
+    job = CreateJobObjectW(NULL, NULL);
+    if (job && !AssignProcessToJobObject(job, child.hProcess)) {
+        CloseHandle(job);
+        job = NULL;
+    }
+    foreground_begin(child.hProcess, job, force, true);
+    for (k = 0; k < presses; k++)
+        foreground_ctrl_c();
+    exited = WaitForSingleObject(child.hProcess, wait_ms) == WAIT_OBJECT_0;
+    foreground_end();
+    if (job)
+        CloseHandle(job);
+    CloseHandle(child.hThread);
+    CloseHandle(child.hProcess);
+    return exited;
+}
+
 int main(void)
 {
     static const char *const pasted[] = { "one", "two", "three" };
@@ -488,6 +526,36 @@ int main(void)
     run("ctrl+k", "abc def\x1b[D\x1b[D\x1b[D\x0b\r", "abc ", 0);
     run("ctrl+w", "abc def\x17\r", "abc ", 0);
     run("ctrl+a/e", "abc\x01X\x05Y\r", "XabcY", 0);
+    /* Ctrl+C clears the line and the next bytes start a fresh one, so
+     * mashed or pasted ^C never swallows the input after it */
+    run("ctrl+c clears the line", "abc\x03" "def\r", "def", 0);
+    run("each ctrl+c starts over", "ab\x03\x03" "cd\r", "cd", 0);
+    /* readline keys the shells bind, and a caret for the rest */
+    run("ctrl+b/f move", "ab\x02X\x06Y\r", "aXbY", 0);
+    run("ctrl+t transposes", "abd\x14\r", "adb", 0);
+    run("ctrl+d deletes at cursor", "abc\x1b[D\x04\r", "ab", 0);
+    run("unbound control shows caret", "a\x07" "b\r", "a^Gb", 0);
+    /* the ^C shows after a prompt, and the next line starts on a new one */
+    {
+        char row0[SCR_COLS + 1];
+        char row1[SCR_COLS + 1];
+
+        read_one("ab\x03" "x\r", 0, line, sizeof(line));
+        scr_clear();
+        scr_feed(captured, captured_len);
+        memcpy(row0, scr[0], SCR_COLS);
+        row0[SCR_COLS] = 0;
+        memcpy(row1, scr[1], SCR_COLS);
+        row1[SCR_COLS] = 0;
+        if (strncmp(row0, "C:\\t> ab^C", 10) != 0 ||
+            strncmp(row1, "C:\\t> x", 7) != 0) {
+            printf("FAIL %-44s row0 \"%s\" row1 \"%s\"\n",
+                   "ctrl+c keeps the prompt", row0, row1);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "ctrl+c keeps the prompt");
+        }
+    }
     /* cursor placement is relative: no CR after the prompt (that made it
      * jump to column 0 and back on every key) */
     read_one("abc\x1b[D", 0, line, sizeof(line));
@@ -562,6 +630,7 @@ int main(void)
     /* inline history suggestions: ghost text is accepted into the buffer
      * by Right at the end of the line, and only then */
     router_history_add("echo hello", 10, true);
+    run("ctrl+p recalls history", "\x10\r", "echo hello", 0);
     run("ghost accepted by right", "ec\x1b[C\r", "echo hello", 0);
     run("enter keeps the typed line", "ec\r", "ec", 0);
     router_history_add("Echo World", 10, true);
@@ -763,6 +832,134 @@ int main(void)
         usage_seq = 0;
     }
 
+    /* command syntax cache: parsing is pure, the store is a file */
+    {
+        char out[RICE_SYNTAX_LINE];
+
+        if (!syntax_extract("usage: git [--version] [--help]\n", "git", out,
+                            sizeof(out)) ||
+            strcmp(out, "git [--version] [--help]") != 0) {
+            printf("FAIL %-44s got \"%s\"\n", "syntax extract usage", out);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "syntax extract usage");
+        }
+        if (!syntax_extract("intro\n\nCMD [/A | /U] [/Q]\n", "cmd", out,
+                            sizeof(out)) ||
+            strcmp(out, "CMD [/A | /U] [/Q]") != 0) {
+            printf("FAIL %-44s got \"%s\"\n", "syntax extract name", out);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "syntax extract name");
+        }
+        if (!syntax_extract("SYNTAX\n    Get-ChildItem [[-Path] <string[]>]\n",
+                            "gci", out, sizeof(out)) ||
+            strcmp(out, "Get-ChildItem [[-Path] <string[]>]") != 0) {
+            printf("FAIL %-44s got \"%s\"\n", "syntax extract heading", out);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "syntax extract heading");
+        }
+        if (syntax_extract("nothing useful here\n", "git", out, sizeof(out))) {
+            printf("FAIL %-44s\n", "syntax extract none");
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "syntax extract none");
+        }
+    }
+    {
+        wchar_t save[1024];
+        wchar_t tmp[MAX_PATH];
+        wchar_t dir[1024];
+        wchar_t path[1024];
+        char out[RICE_SYNTAX_LINE];
+        DWORD got = GetEnvironmentVariableW(L"LOCALAPPDATA", save,
+                                            RICE_ARRAY_LEN(save));
+
+        GetTempPathW(MAX_PATH, tmp);
+        SetEnvironmentVariableW(L"LOCALAPPDATA", tmp);
+        syntax_lock_init();
+        EnterCriticalSection(&syntax_lock);
+        syntax_count = 0;
+        LeaveCriticalSection(&syntax_lock);
+        syntax_loaded = false;
+        _snwprintf(dir, RICE_ARRAY_LEN(dir), L"%s\\rice\\config", tmp);
+        dir[RICE_ARRAY_LEN(dir) - 1] = 0;
+        _snwprintf(path, RICE_ARRAY_LEN(path), L"%s\\syntax", dir);
+        path[RICE_ARRAY_LEN(path) - 1] = 0;
+        DeleteFileW(path); /* start from nothing, even after an earlier run */
+        syntax_save_entry("faketool", "faketool [options] <file>");
+        syntax_load();
+        if (syntax_lookup("faketool", out, sizeof(out)) == 0 ||
+            strcmp(out, "faketool [options] <file>") != 0 ||
+            syntax_lookup("missing", out, sizeof(out)) != 0) {
+            printf("FAIL %-44s got \"%s\"\n", "syntax file round-trip", out);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "syntax file round-trip");
+        }
+        DeleteFileW(path);
+        RemoveDirectoryW(dir);
+        {
+            wchar_t sub[1024];
+
+            _snwprintf(sub, RICE_ARRAY_LEN(sub), L"%s\\rice", tmp);
+            sub[RICE_ARRAY_LEN(sub) - 1] = 0;
+            RemoveDirectoryW(sub);
+        }
+        if (got)
+            SetEnvironmentVariableW(L"LOCALAPPDATA", save);
+        else
+            SetEnvironmentVariableW(L"LOCALAPPDATA", NULL);
+        EnterCriticalSection(&syntax_lock);
+        syntax_count = 0;
+        LeaveCriticalSection(&syntax_lock);
+        syntax_loaded = false;
+    }
+
+    /* the usage hint under the line */
+    {
+        syntax_lock_init();
+        EnterCriticalSection(&syntax_lock);
+        syntax_count = 0;
+        strcpy(syntax_cache[syntax_count].name, "faketool");
+        strcpy(syntax_cache[syntax_count].syntax, "faketool [options] <file>");
+        syntax_cache[syntax_count].state = 2;
+        syntax_count++;
+        LeaveCriticalSection(&syntax_lock);
+
+        read_one("faketool x", 0, line, sizeof(line));
+        if (!strstr(captured, "\r\n\x1b[90mfaketool [options] <file>")) {
+            printf("FAIL %-44s\n", "syntax hint under the line");
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "syntax hint under the line");
+        }
+        /* the hint row is painted below, but the cursor must come back to
+         * the end of the input: 6 prompt columns + 10 typed */
+        scr_clear();
+        scr_feed(captured, captured_len);
+        if (scr_y != 0 || scr_x != 16) {
+            printf("FAIL %-44s cursor %d,%d\n", "syntax hint keeps cursor",
+                   scr_x, scr_y);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "syntax hint keeps cursor");
+        }
+
+        read_one("othercmd", 0, line, sizeof(line));
+        if (strstr(captured, "faketool [options]")) {
+            printf("FAIL %-44s\n", "syntax hint only for known commands");
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "syntax hint only for known commands");
+        }
+
+        EnterCriticalSection(&syntax_lock);
+        syntax_count = 0;
+        LeaveCriticalSection(&syntax_lock);
+    }
+
     /* implicit directory navigation */
     {
         dir_menu menu;
@@ -832,9 +1029,13 @@ int main(void)
         enter(L"unique");
         menu_case("tab completes a file", "LI\t\r", "LICENSE", L"unique");
         enter(L"");
-        /* space accepts the selection and is not typed itself */
-        menu_case("space completes the selection", "menu\\a b\r",
-                  "menu\\alpha\\b", L"rice-tab-harness");
+        /* space accepts only an entry Up/Down highlighted; an auto-opened
+         * list must not eat the space */
+        menu_case("space is a space until highlighted", "menu\\a b\r",
+                  "menu\\a b", L"rice-tab-harness");
+        enter(L"");
+        menu_case("space completes a highlighted entry",
+                  "menu\\\x1b[B b\r", "menu\\alpha\\b", L"rice-tab-harness");
         enter(L"");
         menu_case("space is a space with no list", "ab cd\r", "ab cd",
                   L"rice-tab-harness");
@@ -1111,6 +1312,18 @@ int main(void)
         }
         SetEnvironmentVariableW(L"RICE_CWD_FILE", got ? save : NULL);
         DeleteFileW(file);
+    }
+
+    /* Ctrl+C escape hatch: the first press is passed on for an attached
+     * child (it may exit cleanly), the second stops the tree; a piped
+     * child is stopped on the first, like cmd stops a pipeline. */
+    if (!foreground_exits(true, 1, 2000) ||
+        foreground_exits(false, 1, 300) ||
+        !foreground_exits(false, 2, 2000)) {
+        printf("FAIL %-44s\n", "foreground ctrl+c stops the tree");
+        failures++;
+    } else {
+        printf("ok   %-44s\n", "foreground ctrl+c stops the tree");
     }
 
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "PASSED", failures,

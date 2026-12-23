@@ -547,6 +547,83 @@ static wchar_t *build_command_line(const char *line, shell_kind kind)
     return result;
 }
 
+/* ------------------------------------------------------------------ */
+/* Ctrl+C during a child                                              */
+/* ------------------------------------------------------------------ */
+
+/* The child in the foreground, so the console Ctrl+C handler can stop its
+ * whole tree. A piped child cannot see the console (its stdin is NUL), so
+ * the first Ctrl+C kills it. An attached child gets the event itself and
+ * is only killed when Ctrl+C arrives twice: once to let it exit cleanly,
+ * twice to insist. Interactive programs (editors, REPLs) are never killed;
+ * Ctrl+C is theirs. */
+
+typedef struct {
+    HANDLE process;
+    HANDLE job;
+    bool force; /* kill on the first Ctrl+C */
+    bool armed; /* may be killed at all */
+    int ctrl_count;
+} foreground_child;
+
+static foreground_child foreground;
+static CRITICAL_SECTION foreground_lock;
+static bool foreground_lock_ready;
+
+static void foreground_lock_init(void)
+{
+    if (foreground_lock_ready)
+        return;
+    InitializeCriticalSection(&foreground_lock);
+    foreground_lock_ready = true;
+}
+
+static void foreground_begin(HANDLE process, HANDLE job, bool force,
+                             bool armed)
+{
+    foreground_lock_init();
+    EnterCriticalSection(&foreground_lock);
+    foreground.process = process;
+    foreground.job = job;
+    foreground.force = force;
+    foreground.armed = armed;
+    foreground.ctrl_count = 0;
+    LeaveCriticalSection(&foreground_lock);
+}
+
+/* Handles are closed only after this, so the handler never touches a
+ * closed handle. */
+static void foreground_end(void)
+{
+    foreground_lock_init();
+    EnterCriticalSection(&foreground_lock);
+    memset(&foreground, 0, sizeof(foreground));
+    LeaveCriticalSection(&foreground_lock);
+}
+
+/* Records one Ctrl+C from the handler thread: the first is passed on, the
+ * next one stops the child (a piped child on the first). */
+static void foreground_ctrl_c(void)
+{
+    if (!foreground_lock_ready)
+        return;
+    EnterCriticalSection(&foreground_lock);
+    if (foreground.armed) {
+        if (foreground.force)
+            foreground.ctrl_count = 2;
+        else
+            foreground.ctrl_count++;
+        if (foreground.ctrl_count >= 2) {
+            if (foreground.job)
+                TerminateJobObject(foreground.job, 130);
+            if (foreground.process)
+                TerminateProcess(foreground.process, 130);
+            foreground.armed = false;
+        }
+    }
+    LeaveCriticalSection(&foreground_lock);
+}
+
 static int run_program(sink *out, const wchar_t *command_line, UINT codepage)
 {
     SECURITY_ATTRIBUTES inherit = { sizeof(inherit), NULL, TRUE };
@@ -559,6 +636,9 @@ static int run_program(sink *out, const wchar_t *command_line, UINT codepage)
     DWORD code = 0;
     BOOL started;
     child_decoder decoder;
+    /* The interactive prompt owns the console: a child here can be
+     * interrupted like cmd interrupts a pipeline. */
+    bool prompt = out->tty && out->console != NULL;
     /* A child may call chcp (or pwsh may retune the console); put the
      * codepages back so later children and rice's own input stay correct. */
     UINT saved_in_cp = GetConsoleCP();
@@ -617,11 +697,44 @@ static int run_program(sink *out, const wchar_t *command_line, UINT codepage)
     if (out->io && out->io->child)
         out->io->child(out->io->user, job);
 
+    /* While a piped child runs the prompt is not reading. The console stays
+     * in rice's raw mode - under ConPTY that is the only mode where Ctrl+C
+     * is still visible as a key record - so the handler and the poll below
+     * can stop the child's tree. */
+    if (prompt)
+        foreground_begin(process.hProcess, job, true, true);
+
     for (;;) {
         DWORD got = 0;
 
-        if (!ReadFile(read_end, buf, sizeof(buf), &got, NULL) || got == 0)
+        if (prompt) {
+            DWORD available = 0;
+
+            if (PeekNamedPipe(read_end, NULL, 0, NULL, &available, NULL) &&
+                available > 0) {
+                DWORD want = available < sizeof(buf) ? available
+                                                     : (DWORD)sizeof(buf);
+
+                if (!ReadFile(read_end, buf, want, &got, NULL) || got == 0)
+                    break;
+            } else if (WaitForSingleObject(process.hProcess, 0) ==
+                       WAIT_OBJECT_0) {
+                break;
+            } else {
+                if (rice_console_ctrl_c_pending(out->console) >= 1) {
+                    if (job)
+                        TerminateJobObject(job, 130);
+                    else
+                        TerminateProcess(process.hProcess, 130);
+                    rice_console_flush_input(out->console);
+                }
+                Sleep(10);
+                continue;
+            }
+        } else if (!ReadFile(read_end, buf, sizeof(buf), &got, NULL) ||
+                   got == 0) {
             break;
+        }
         if (codepage == 0)
             decoder_write(out, &decoder, buf, got);
         else
@@ -634,6 +747,8 @@ static int run_program(sink *out, const wchar_t *command_line, UINT codepage)
     GetExitCodeProcess(process.hProcess, &code);
     if (out->io && out->io->child)
         out->io->child(out->io->user, NULL);
+    if (prompt)
+        foreground_end();
     if (job)
         CloseHandle(job);
     CloseHandle(process.hThread);
@@ -718,18 +833,29 @@ static bool is_interactive_program(const char *line)
 }
 
 /* Runs a command with the console attached instead of pipes, so the program
- * gets a TTY: echo, line editing, Ctrl+C and its own screen handling. */
-static int run_attached(sink *out, const wchar_t *command_line)
+ * gets a TTY: echo, line editing, Ctrl+C and its own screen handling.
+ * `interruptible` arms the Ctrl+C escape hatch for programs that are not
+ * interactive by nature (a dev server, a long build): interactive ones own
+ * Ctrl+C and are never killed behind their back. */
+static int run_attached(sink *out, const wchar_t *command_line,
+                        bool interruptible)
 {
     STARTUPINFOW startup;
     PROCESS_INFORMATION process;
     DWORD code = 0;
     HANDLE handles[3];
+    HANDLE job = NULL;
     size_t i;
     UINT saved_in_cp = GetConsoleCP();
     UINT saved_out_cp = GetConsoleOutputCP();
+    /* Under ConPTY the terminal only delivers Ctrl+C as a raw key record,
+     * so keep rice's raw input for children we may have to stop - their
+     * stdin is a pty pipe, not this console. A real console gets its
+     * normal mode back for the child (prompts, echo, line editing). */
+    bool keep_raw = interruptible && rice_console_adopted(out->console);
 
-    rice_console_suspend(out->console);
+    if (!keep_raw)
+        rice_console_suspend(out->console);
 
     /* The child inherits our standard handles, so they must be inheritable;
      * otherwise it starts without a stdin/stdout and exits at once. */
@@ -755,12 +881,38 @@ static int run_attached(sink *out, const wchar_t *command_line)
         return -1;
     }
 
-    WaitForSingleObject(process.hProcess, INFINITE);
+    if (interruptible) {
+        /* Group the tree so a forced Ctrl+C stops pnpm and the node it
+         * spawned, not only the cmd.exe wrapper. */
+        job = CreateJobObjectW(NULL, NULL);
+        if (job && !AssignProcessToJobObject(job, process.hProcess)) {
+            CloseHandle(job);
+            job = NULL;
+        }
+        foreground_begin(process.hProcess, job, false, true);
+        while (WaitForSingleObject(process.hProcess, 250) == WAIT_TIMEOUT) {
+            /* Two Ctrl+C records in the buffer (see ctrl_c_pending): the
+             * first is left to the child, the second stops its tree. */
+            if (rice_console_ctrl_c_pending(out->console) >= 2) {
+                if (job)
+                    TerminateJobObject(job, 130);
+                else
+                    TerminateProcess(process.hProcess, 130);
+                rice_console_flush_input(out->console);
+                break;
+            }
+        }
+        foreground_end();
+    } else {
+        WaitForSingleObject(process.hProcess, INFINITE);
+    }
     GetExitCodeProcess(process.hProcess, &code);
+    if (job)
+        CloseHandle(job);
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
-
-    rice_console_resume(out->console);
+    if (!keep_raw)
+        rice_console_resume(out->console);
     if (saved_out_cp)
         SetConsoleOutputCP(saved_out_cp);
     if (saved_in_cp)
@@ -1673,11 +1825,33 @@ static int session_read(sink *out)
 
     while (!done) {
         DWORD got = 0;
+        DWORD available = 0;
 
-        if (!ReadFile(session.output, buf, sizeof(buf), &got, NULL) || got == 0)
+        if (!PeekNamedPipe(session.output, NULL, 0, NULL, &available, NULL))
             break;
-        if (session_consume(out, buf, got, &code))
-            done = true;
+        if (available > 0) {
+            DWORD want = available < sizeof(buf) ? available
+                                                 : (DWORD)sizeof(buf);
+
+            if (!ReadFile(session.output, buf, want, &got, NULL) || got == 0)
+                break;
+            if (session_consume(out, buf, got, &code))
+                done = true;
+            continue;
+        }
+        if (WaitForSingleObject(session.process, 0) == WAIT_OBJECT_0)
+            break; /* drained, and the session is gone */
+        /* Two Ctrl+C records in the prompt's buffer: stop the session. It
+         * is restarted for the next PowerShell command. */
+        if (out->console && rice_console_ctrl_c_pending(out->console) >= 2) {
+            if (session.job)
+                TerminateJobObject(session.job, 130);
+            else
+                TerminateProcess(session.process, 130);
+            rice_console_flush_input(out->console);
+            continue;
+        }
+        Sleep(10);
     }
 
     if (!done) {
@@ -1710,7 +1884,14 @@ static bool run_session(sink *out, const char *line, int *code)
 
     if (out->io && out->io->child)
         out->io->child(out->io->user, session.job);
+    /* The session child shares the console; the prompt keeps it raw so
+     * Ctrl+C records stay visible, and session_read stops the session when
+     * the user presses it twice. */
+    if (out->console)
+        foreground_begin(session.process, session.job, false, true);
     *code = session_read(out);
+    if (out->console)
+        foreground_end();
     if (out->io && out->io->child)
         out->io->child(out->io->user, NULL);
     if (!session.alive)
@@ -1744,18 +1925,22 @@ static int execute(sink *out, const char *line, shell_kind kind, bool force_tty)
      * the stream instead: UTF-8 from node and friends, OEM from cmd itself. */
     codepage = kind == SHELL_PWSH ? CP_UTF8 : GetConsoleOutputCP();
 
-    if (out->tty && (force_tty || is_interactive_program(line) ||
-                     (out->console && simple_command(line)))) {
-        if (out->console)
-            code = run_attached(out, command_line);
-        else if (out->io)
-            code = run_pty(out, command_line);
-        else
+    {
+        bool interactive = is_interactive_program(line);
+
+        if (out->tty && (force_tty || interactive ||
+                         (out->console && simple_command(line)))) {
+            if (out->console)
+                code = run_attached(out, command_line, !interactive);
+            else if (out->io)
+                code = run_pty(out, command_line);
+            else
+                code = run_program(out, command_line, codepage);
+            if (code == (int)0xC000013A) /* Ctrl+C killed the child */
+                code = 130;
+        } else {
             code = run_program(out, command_line, codepage);
-        if (code == (int)0xC000013A) /* Ctrl+C killed the child */
-            code = 130;
-    } else {
-        code = run_program(out, command_line, codepage);
+        }
     }
     free(command_line);
     return code;
@@ -2044,6 +2229,7 @@ static bool is_drive_change(const char *line)
 
 #define RICE_ROUTER_HISTORY_MAX 32
 #define RICE_ROUTER_HISTORY_LINE 1024
+#define RICE_SYNTAX_LINE 192
 
 typedef struct {
     wchar_t *name;
@@ -2097,6 +2283,8 @@ typedef struct {
     char suggestion[RICE_ROUTER_HISTORY_LINE]; /* ghost suffix, not in buf */
     size_t suggestion_len;
     bool suggestion_dismissed;
+    char syntax[RICE_SYNTAX_LINE]; /* usage hint under the line, not in buf */
+    size_t syntax_len;
     size_t hist_index; /* entry shown by Up/Down; count means the fresh line */
     dir_menu menu;
 } line_editor;
@@ -2401,6 +2589,743 @@ static void editor_update_suggestion(line_editor *ed)
             utf8_columns(ed->suggestion, len) >= ed->cols)
         return;
     ed->suggestion_len = len;
+}
+
+/* ---------------------------------------------------------------- */
+/* command syntax cache                                              */
+/* ---------------------------------------------------------------- */
+
+/* A usage line per command, probed once in the background the first time a
+ * command runs (the shells at startup) and kept in a plain array of structs
+ * backed by a file next to the history. Showing the hint costs the editor
+ * one short locked scan; a probe never touches the input loop. */
+
+#define RICE_SYNTAX_MAX 128
+#define RICE_SYNTAX_NAME 64
+#define RICE_SYNTAX_QUEUE 8
+#define RICE_SYNTAX_FILE_MAX (64 * 1024)
+#define RICE_SYNTAX_HEADER "rice-syntax 1"
+#define RICE_SYNTAX_CAPTURE 2048
+#define RICE_SYNTAX_TIMEOUT 400
+#define RICE_SYNTAX_PWSH_TIMEOUT 3000
+
+typedef struct {
+    char name[RICE_SYNTAX_NAME];
+    char syntax[RICE_SYNTAX_LINE];
+    unsigned char state; /* 0 empty, 1 queued, 2 probed */
+} syntax_entry;
+
+static syntax_entry syntax_cache[RICE_SYNTAX_MAX];
+static size_t syntax_count;
+static CRITICAL_SECTION syntax_lock;
+static bool syntax_lock_ready;
+static bool syntax_loaded;
+static HANDLE syntax_event;
+static HANDLE syntax_thread;
+static volatile LONG syntax_stop;
+static char syntax_queue[RICE_SYNTAX_QUEUE][RICE_SYNTAX_NAME];
+static size_t syntax_queue_head;
+static size_t syntax_queue_tail;
+static size_t syntax_queue_count;
+
+static void syntax_lock_init(void)
+{
+    if (syntax_lock_ready)
+        return;
+    InitializeCriticalSection(&syntax_lock);
+    syntax_lock_ready = true;
+}
+
+/* Entry for a command name, or NULL. Caller holds the lock, or nothing
+ * else is running yet. */
+static syntax_entry *syntax_slot(const char *name)
+{
+    size_t i;
+
+    for (i = 0; i < syntax_count; i++)
+        if (_stricmp(syntax_cache[i].name, name) == 0)
+            return &syntax_cache[i];
+    return NULL;
+}
+
+/* Copies the cached usage line for `name` into `out`; 0 when the command
+ * was never probed or has no usage line. */
+static size_t syntax_lookup(const char *name, char *out, size_t cap)
+{
+    size_t i;
+    size_t len = 0;
+
+    if (!syntax_lock_ready || cap == 0)
+        return 0;
+    EnterCriticalSection(&syntax_lock);
+    for (i = 0; i < syntax_count; i++) {
+        if (syntax_cache[i].state == 2 &&
+            _stricmp(syntax_cache[i].name, name) == 0) {
+            strncpy(out, syntax_cache[i].syntax, cap - 1);
+            out[cap - 1] = 0;
+            len = strlen(out);
+            break;
+        }
+    }
+    LeaveCriticalSection(&syntax_lock);
+    return len;
+}
+
+static bool syntax_file_path(wchar_t *out, size_t cap)
+{
+    wchar_t dir[1024];
+
+    if (!config_dir_path(dir, RICE_ARRAY_LEN(dir)))
+        return false;
+    _snwprintf(out, cap, L"%s\\syntax", dir);
+    out[cap - 1] = 0;
+    return true;
+}
+
+/* Rewrites the file from the cache, dropping duplicates and stale records. */
+static void syntax_save_all(void)
+{
+    wchar_t dir[1024];
+    wchar_t path[1024];
+    FILE *file;
+    size_t i;
+
+    if (!config_dir_path(dir, RICE_ARRAY_LEN(dir)) ||
+        !syntax_file_path(path, RICE_ARRAY_LEN(path)))
+        return;
+    SHCreateDirectoryExW(NULL, dir, NULL);
+    file = _wfopen(path, L"wb");
+    if (!file)
+        return;
+    fputs(RICE_SYNTAX_HEADER "\n", file);
+    EnterCriticalSection(&syntax_lock);
+    for (i = 0; i < syntax_count; i++)
+        if (syntax_cache[i].state == 2)
+            fprintf(file, "%s\t%s\n", syntax_cache[i].name,
+                    syntax_cache[i].syntax);
+    LeaveCriticalSection(&syntax_lock);
+    fclose(file);
+}
+
+/* Appends one record. Like the history, the file is append-only until it
+ * grows past the cap; a duplicate name is skipped on load. Runs in the
+ * worker, never at the prompt. */
+static void syntax_save_entry(const char *name, const char *syntax)
+{
+    wchar_t dir[1024];
+    wchar_t path[1024];
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    FILE *file;
+    bool fresh;
+
+    if (!config_dir_path(dir, RICE_ARRAY_LEN(dir)) ||
+        !syntax_file_path(path, RICE_ARRAY_LEN(path)))
+        return;
+    SHCreateDirectoryExW(NULL, dir, NULL);
+    fresh = GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES;
+    file = _wfopen(path, L"ab");
+    if (file) {
+        if (fresh)
+            fputs(RICE_SYNTAX_HEADER "\n", file);
+        fprintf(file, "%s\t%s\n", name, syntax);
+        fclose(file);
+    }
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &info))
+        return;
+    if ((((unsigned long long)info.nFileSizeHigh << 32) | info.nFileSizeLow) >
+        RICE_SYNTAX_FILE_MAX)
+        syntax_save_all();
+}
+
+static void syntax_load(void)
+{
+    wchar_t path[1024];
+    FILE *file;
+    char line[RICE_SYNTAX_NAME + RICE_SYNTAX_LINE + 8];
+
+    if (syntax_loaded)
+        return;
+    syntax_loaded = true;
+    syntax_lock_init();
+    if (!syntax_file_path(path, RICE_ARRAY_LEN(path)))
+        return;
+    file = _wfopen(path, L"rb");
+    if (!file)
+        return;
+    while (fgets(line, sizeof(line), file)) {
+        char *tab;
+        size_t len = strlen(line);
+
+        while (len && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+            line[--len] = 0;
+        if (!line[0] || strcmp(line, RICE_SYNTAX_HEADER) == 0)
+            continue;
+        tab = strchr(line, '\t');
+        /* An empty syntax after the tab is a cached "nothing to show": kept
+         * so a probed command is never probed again. */
+        if (!tab || tab == line)
+            continue;
+        *tab = 0;
+        if (strlen(line) >= RICE_SYNTAX_NAME ||
+            strlen(tab + 1) >= RICE_SYNTAX_LINE || syntax_slot(line))
+            continue;
+        if (syntax_count >= RICE_SYNTAX_MAX)
+            break;
+        strcpy(syntax_cache[syntax_count].name, line);
+        strcpy(syntax_cache[syntax_count].syntax, tab + 1);
+        syntax_cache[syntax_count].state = 2;
+        syntax_count++;
+    }
+    fclose(file);
+}
+
+/* One displayable line: whitespace runs collapse, control bytes go. */
+static void syntax_clean(const char *text, size_t len, char *out, size_t cap)
+{
+    size_t i = 0;
+    size_t used = 0;
+    bool space = false;
+
+    if (cap == 0)
+        return;
+    while (i < len && used + 1 < cap) {
+        unsigned char c = (unsigned char)text[i++];
+
+        if (c == ' ' || c == '\t') {
+            space = used > 0;
+            continue;
+        }
+        if (c < 0x20 || c == 0x7f)
+            continue;
+        if (space && used + 1 < cap)
+            out[used++] = ' ';
+        space = false;
+        out[used++] = (char)c;
+    }
+    out[used] = 0;
+}
+
+/* The usage line inside help output: an explicit "usage:" line, the line
+ * under a SYNTAX heading, else the first line that starts with the command
+ * name and continues like a command line ("dir [...", "CMD [/A..."). */
+static bool syntax_extract(const char *text, const char *name, char *out,
+                           size_t cap)
+{
+    const char *line = text;
+    const char *candidate = NULL;
+    size_t candidate_len = 0;
+    size_t name_len = strlen(name);
+    bool syntax_next = false;
+
+    while (line && *line) {
+        const char *end = strchr(line, '\n');
+        size_t len = end ? (size_t)(end - line) : strlen(line);
+        const char *trim = line;
+        size_t trim_len = len;
+
+        while (trim_len && (*trim == ' ' || *trim == '\t')) {
+            trim++;
+            trim_len--;
+        }
+        while (trim_len && (trim[trim_len - 1] == ' ' ||
+                            trim[trim_len - 1] == '\t' ||
+                            trim[trim_len - 1] == '\r'))
+            trim_len--;
+
+        if (syntax_next && trim_len) {
+            syntax_clean(trim, trim_len, out, cap);
+            return true;
+        }
+        if (trim_len >= 6 && _strnicmp(trim, "syntax", 6) == 0 &&
+            (trim_len == 6 || trim[6] == ':')) {
+            syntax_next = true;
+        } else if (trim_len >= 6 && _strnicmp(trim, "usage:", 6) == 0) {
+            const char *rest = trim + 6;
+            size_t rest_len = trim_len - 6;
+
+            while (rest_len && (*rest == ' ' || *rest == '\t')) {
+                rest++;
+                rest_len--;
+            }
+            if (rest_len) {
+                syntax_clean(rest, rest_len, out, cap);
+                return true;
+            }
+            syntax_next = true;
+        } else if (!candidate && name_len && trim_len > name_len &&
+                   _strnicmp(trim, name, name_len) == 0) {
+            char after = trim[name_len];
+
+            if (after == ' ' || after == '[' || after == '(') {
+                candidate = trim;
+                candidate_len = trim_len;
+            }
+        }
+        if (!end)
+            break;
+        line = end + 1;
+    }
+    if (candidate) {
+        syntax_clean(candidate, candidate_len, out, cap);
+        return true;
+    }
+    return false;
+}
+
+/* Copies at most cap-1 bytes of UTF-8, never splitting a sequence. */
+static size_t syntax_copy_utf8(const char *text, size_t len, char *out,
+                               size_t cap)
+{
+    if (len > cap - 1)
+        len = cap - 1;
+    while (len > 0 && ((unsigned char)text[len] & 0xC0) == 0x80)
+        len--;
+    memcpy(out, text, len);
+    out[len] = 0;
+    return len;
+}
+
+/* Runs one help probe and keeps the first bytes of its output. The child
+ * gets NUL stdin, a hidden window and a hard deadline. */
+static size_t syntax_capture(const wchar_t *command_line, UINT codepage,
+                             char *out, size_t cap, DWORD timeout_ms)
+{
+    SECURITY_ATTRIBUTES inherit = { sizeof(inherit), NULL, TRUE };
+    STARTUPINFOW startup;
+    PROCESS_INFORMATION process;
+    HANDLE read_end = NULL;
+    HANDLE write_end = NULL;
+    HANDLE null_in = NULL;
+    bool null_owned = false;
+    bool started = false;
+    char raw[RICE_SYNTAX_CAPTURE];
+    size_t used = 0;
+    DWORD began = GetTickCount();
+
+    if (cap == 0)
+        return 0;
+    out[0] = 0;
+    if (!CreatePipe(&read_end, &write_end, &inherit, 0))
+        return 0;
+    SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0);
+
+    null_in = CreateFileW(L"NUL", GENERIC_READ,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit,
+                          OPEN_EXISTING, 0, NULL);
+    if (null_in == INVALID_HANDLE_VALUE)
+        null_in = NULL;
+    else
+        null_owned = true;
+    if (!null_in)
+        null_in = GetStdHandle(STD_INPUT_HANDLE);
+
+    ZeroMemory(&startup, sizeof(startup));
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    startup.wShowWindow = SW_HIDE;
+    startup.hStdInput = null_in;
+    startup.hStdOutput = write_end;
+    startup.hStdError = write_end;
+
+    ZeroMemory(&process, sizeof(process));
+    if (CreateProcessW(NULL, (wchar_t *)command_line, NULL, NULL, TRUE,
+                       CREATE_NO_WINDOW, NULL, NULL, &startup, &process))
+        started = true;
+    CloseHandle(write_end);
+    if (!started) {
+        CloseHandle(read_end);
+        if (null_owned)
+            CloseHandle(null_in);
+        return 0;
+    }
+
+    while (used + 1 < sizeof(raw)) {
+        DWORD available = 0;
+
+        if (PeekNamedPipe(read_end, NULL, 0, NULL, &available, NULL) &&
+            available > 0) {
+            DWORD got = 0;
+            DWORD want = (DWORD)(sizeof(raw) - 1 - used);
+
+            if (available < want)
+                want = available;
+            if (!ReadFile(read_end, raw + used, want, &got, NULL) || got == 0)
+                break;
+            used += got;
+            continue;
+        }
+        if (WaitForSingleObject(process.hProcess, 0) == WAIT_OBJECT_0)
+            break;
+        if (GetTickCount() - began >= timeout_ms || syntax_stop) {
+            TerminateProcess(process.hProcess, 0);
+            break;
+        }
+        Sleep(10);
+    }
+    raw[used] = 0;
+
+    /* Still running means the loop stopped early (deadline or a full
+     * buffer): kill it instead of waiting on a child that may be blocked
+     * writing to the pipe we stopped reading. */
+    if (WaitForSingleObject(process.hProcess, 0) != WAIT_OBJECT_0)
+        TerminateProcess(process.hProcess, 0);
+    WaitForSingleObject(process.hProcess, 1000);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    CloseHandle(read_end);
+    if (null_owned)
+        CloseHandle(null_in);
+
+    if (codepage == 0 || codepage == CP_UTF8)
+        return syntax_copy_utf8(raw, used, out, cap);
+    {
+        wchar_t wide[RICE_SYNTAX_CAPTURE];
+        char *utf8;
+        int wlen = MultiByteToWideChar(codepage, 0, raw, (int)used, wide,
+                                      (int)RICE_ARRAY_LEN(wide));
+        int len;
+        size_t result;
+
+        if (wlen <= 0)
+            return syntax_copy_utf8(raw, used, out, cap);
+        utf8 = malloc((size_t)wlen * 3 + 1);
+        if (!utf8)
+            return syntax_copy_utf8(raw, used, out, cap);
+        len = WideCharToMultiByte(CP_UTF8, 0, wide, wlen, utf8, wlen * 3,
+                                 NULL, NULL);
+        result = len > 0 ? syntax_copy_utf8(utf8, (size_t)len, out, cap) : 0;
+        if (result == 0)
+            out[0] = 0;
+        free(utf8);
+        return result;
+    }
+}
+
+/* One probe: capture, decode, extract. True when a usage line was found. */
+static bool syntax_probe_line(const wchar_t *command_line, const char *name,
+                              UINT codepage, DWORD timeout_ms, char *out,
+                              size_t cap)
+{
+    char raw[RICE_SYNTAX_CAPTURE];
+    size_t len = syntax_capture(command_line, codepage, raw, sizeof(raw),
+                                timeout_ms);
+
+    if (len == 0)
+        return false;
+    return syntax_extract(raw, name, out, cap);
+}
+
+static bool is_ps_word(const char *name)
+{
+    size_t len = strlen(name);
+    size_t i;
+
+    if (is_verb_noun(name, len))
+        return true;
+    for (i = 0; i < RICE_ARRAY_LEN(ps_alias_words); i++)
+        if (token_matches(name, len, ps_alias_words[i]))
+            return true;
+    return false;
+}
+
+/* Fills `out` with the usage line for one command, cheapest source first:
+ * builtin help for cmd words, Get-Command for PowerShell words, the usual
+ * -h/--help//? ladder for everything else. */
+static void syntax_probe(const char *name, char *out, size_t cap)
+{
+    wchar_t wide[RICE_SYNTAX_NAME];
+    wchar_t command[2048];
+    char base[RICE_SYNTAX_NAME];
+    const wchar_t *shell = pwsh_shell();
+    size_t i;
+    size_t base_start = 0;
+
+    out[0] = 0;
+    wide_from_utf8_buf(name, wide, RICE_ARRAY_LEN(wide));
+    if (!wide[0])
+        return;
+    for (i = 0; wide[i]; i++)
+        if (wide[i] == L'\\' || wide[i] == L'/')
+            base_start = i + 1;
+    if (!utf8_from_wide_range(wide + base_start, wcslen(wide + base_start),
+                              base, sizeof(base)))
+        return;
+    i = strlen(base);
+    if (i > 4 && _stricmp(base + i - 4, ".exe") == 0)
+        base[i - 4] = 0;
+    if (!base[0])
+        return;
+
+    if (_stricmp(base, "cmd") == 0) {
+        _snwprintf(command, RICE_ARRAY_LEN(command), L"\"%ls\" /?",
+                   cmd_shell());
+        command[RICE_ARRAY_LEN(command) - 1] = 0;
+        syntax_probe_line(command, base, GetOEMCP(), RICE_SYNTAX_TIMEOUT, out,
+                          cap);
+        return;
+    }
+    if (shell && (_stricmp(base, "pwsh") == 0 ||
+                  _stricmp(base, "powershell") == 0)) {
+        _snwprintf(command, RICE_ARRAY_LEN(command), L"\"%ls\" -?", shell);
+        command[RICE_ARRAY_LEN(command) - 1] = 0;
+        syntax_probe_line(command, base, CP_UTF8, RICE_SYNTAX_PWSH_TIMEOUT,
+                          out, cap);
+        return;
+    }
+
+    /* cmd builtins and the tools cmd knows: their own /? is the help. */
+    for (i = 0; i < RICE_ARRAY_LEN(cmd_words); i++) {
+        if (_stricmp(base, cmd_words[i]) != 0)
+            continue;
+        _snwprintf(command, RICE_ARRAY_LEN(command), L"\"%ls\" /d /c %ls /?",
+                   cmd_shell(), wide);
+        command[RICE_ARRAY_LEN(command) - 1] = 0;
+        if (syntax_probe_line(command, base, GetOEMCP(), RICE_SYNTAX_TIMEOUT,
+                              out, cap))
+            return;
+        _snwprintf(command, RICE_ARRAY_LEN(command),
+                   L"\"%ls\" /d /c help %ls", cmd_shell(), wide);
+        command[RICE_ARRAY_LEN(command) - 1] = 0;
+        syntax_probe_line(command, base, GetOEMCP(), RICE_SYNTAX_TIMEOUT, out,
+                          cap);
+        return;
+    }
+
+    if (shell && is_ps_word(name)) {
+        static const wchar_t *const forms[] = {
+            L"Get-Command '%ls' -Syntax",
+            L"Get-Help '%ls'",
+        };
+        size_t f;
+
+        for (f = 0; f < RICE_ARRAY_LEN(forms); f++) {
+            int used;
+
+            used = swprintf(command, RICE_ARRAY_LEN(command),
+                            L"\"%ls\" -NoLogo -NoProfile -NonInteractive -Command ",
+                            shell);
+            if (used <= 0)
+                continue;
+            {
+                wchar_t script[RICE_SYNTAX_NAME + 64];
+
+                _snwprintf(script, RICE_ARRAY_LEN(script), forms[f], wide);
+                script[RICE_ARRAY_LEN(script) - 1] = 0;
+                append_quoted(command + used, script);
+            }
+            if (syntax_probe_line(command, base, CP_UTF8,
+                                  RICE_SYNTAX_PWSH_TIMEOUT, out, cap))
+                return;
+        }
+        return;
+    }
+
+    {
+        static const wchar_t *const ladder[] = { L"-h", L"--help", L"/?" };
+        size_t k;
+
+        for (k = 0; k < RICE_ARRAY_LEN(ladder); k++) {
+            _snwprintf(command, RICE_ARRAY_LEN(command), L"\"%ls\" %ls", wide,
+                       ladder[k]);
+            command[RICE_ARRAY_LEN(command) - 1] = 0;
+            if (syntax_probe_line(command, base, GetOEMCP(),
+                                  RICE_SYNTAX_TIMEOUT, out, cap))
+                return;
+        }
+    }
+}
+
+static DWORD WINAPI syntax_thread_main(LPVOID param)
+{
+    (void)param;
+    for (;;) {
+        WaitForSingleObject(syntax_event, INFINITE);
+        for (;;) {
+            char name[RICE_SYNTAX_NAME];
+            char syntax[RICE_SYNTAX_LINE];
+            syntax_entry *entry;
+
+            if (syntax_stop)
+                return 0;
+            EnterCriticalSection(&syntax_lock);
+            if (syntax_queue_count == 0) {
+                LeaveCriticalSection(&syntax_lock);
+                break;
+            }
+            strcpy(name, syntax_queue[syntax_queue_head]);
+            syntax_queue_head = (syntax_queue_head + 1) % RICE_SYNTAX_QUEUE;
+            syntax_queue_count--;
+            LeaveCriticalSection(&syntax_lock);
+
+            syntax_probe(name, syntax, sizeof(syntax));
+
+            EnterCriticalSection(&syntax_lock);
+            entry = syntax_slot(name);
+            if (entry) {
+                memcpy(entry->syntax, syntax, sizeof(entry->syntax));
+                entry->syntax[sizeof(entry->syntax) - 1] = 0;
+                entry->state = 2;
+            }
+            LeaveCriticalSection(&syntax_lock);
+            syntax_save_entry(name, syntax);
+        }
+    }
+}
+
+static bool syntax_start(void)
+{
+    if (syntax_thread)
+        return true;
+    syntax_lock_init();
+    if (!syntax_event)
+        syntax_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!syntax_event)
+        return false;
+    InterlockedExchange(&syntax_stop, 0);
+    syntax_thread = CreateThread(NULL, 256 * 1024, syntax_thread_main, NULL,
+                                 0, NULL);
+    return syntax_thread != NULL;
+}
+
+/* Called when the prompt loop ends: a running probe is killed at its next
+ * poll, so this never waits for a full timeout. */
+static void syntax_shutdown(void)
+{
+    if (!syntax_thread)
+        return;
+    InterlockedExchange(&syntax_stop, 1);
+    SetEvent(syntax_event);
+    WaitForSingleObject(syntax_thread, 5000);
+    CloseHandle(syntax_thread);
+    syntax_thread = NULL;
+}
+
+/* Queues a command for probing unless it was already probed or is queued. */
+static void syntax_enqueue(const char *name)
+{
+    syntax_entry *entry;
+    bool push = false;
+
+    if (!name[0] || strlen(name) >= RICE_SYNTAX_NAME)
+        return;
+    syntax_lock_init();
+    EnterCriticalSection(&syntax_lock);
+    entry = syntax_slot(name);
+    if (!entry) {
+        if (syntax_count >= RICE_SYNTAX_MAX) {
+            LeaveCriticalSection(&syntax_lock);
+            return;
+        }
+        entry = &syntax_cache[syntax_count++];
+        strcpy(entry->name, name);
+        entry->syntax[0] = 0;
+        entry->state = 0;
+    }
+    if (entry->state == 0 && syntax_queue_count < RICE_SYNTAX_QUEUE) {
+        strcpy(syntax_queue[syntax_queue_tail], name);
+        syntax_queue_tail = (syntax_queue_tail + 1) % RICE_SYNTAX_QUEUE;
+        syntax_queue_count++;
+        entry->state = 1;
+        push = true;
+    }
+    LeaveCriticalSection(&syntax_lock);
+
+    if (!push)
+        return;
+    if (syntax_start())
+        SetEvent(syntax_event);
+    else {
+        /* No worker: leave the slot free so a later line retries. */
+        EnterCriticalSection(&syntax_lock);
+        entry->state = 0;
+        LeaveCriticalSection(&syntax_lock);
+    }
+}
+
+/* Seeded at startup: the shells are always there and most lines start with
+ * them or their builtins. Only queues; the worker does the probing. */
+static void syntax_seed(void)
+{
+    const wchar_t *shell = pwsh_shell();
+
+    syntax_enqueue("cmd");
+    if (shell) {
+        const wchar_t *base = wcsrchr(shell, L'\\');
+        char name[RICE_SYNTAX_NAME];
+        size_t len;
+
+        base = base ? base + 1 : shell;
+        len = wcslen(base);
+        if (len > 4)
+            len -= 4; /* .exe */
+        if (utf8_from_wide_range(base, len, name, sizeof(name)))
+            syntax_enqueue(name);
+    }
+}
+
+/* Queues the command word of an executed line. Shell prefixes only choose
+ * the interpreter, so the word after them is the one probed; rice's own
+ * builtins and names with shell metacharacters are skipped. */
+static void syntax_note(const char *line, size_t len)
+{
+    size_t start = 0;
+    size_t end;
+    char name[RICE_SYNTAX_NAME];
+    size_t i;
+
+    while (start < len && (line[start] == ' ' || line[start] == '\t'))
+        start++;
+    end = start;
+    while (end < len && line[end] != ' ' && line[end] != '\t')
+        end++;
+    if (end == start || end - start >= sizeof(name))
+        return;
+    memcpy(name, line + start, end - start);
+    name[end - start] = 0;
+
+    if (_stricmp(name, "cmd:") == 0 || _stricmp(name, "pwsh:") == 0 ||
+        _stricmp(name, "ps:") == 0 || _stricmp(name, "tty:") == 0) {
+        syntax_note(line + end, len - end);
+        return;
+    }
+    if (_stricmp(name, "exit") == 0 || _stricmp(name, "quit") == 0)
+        return;
+    for (i = 0; name[i]; i++) {
+        unsigned char c = (unsigned char)name[i];
+
+        if (!(isalnum(c) || c == '.' || c == '_' || c == '-' || c == ':' ||
+              c == '\\' || c == '/'))
+            return;
+    }
+    syntax_enqueue(name);
+}
+
+/* The usage hint under the prompt: the first word of the line, when it has
+ * been probed before. Pure cache lookup, nothing here starts a process. */
+static void editor_update_syntax(line_editor *ed)
+{
+    char name[RICE_SYNTAX_NAME];
+    size_t start = 0;
+    size_t end;
+    size_t len;
+
+    ed->syntax_len = 0;
+    if (ed->cols < 4)
+        return;
+    while (start < ed->len && (ed->buf[start] == ' ' || ed->buf[start] == '\t'))
+        start++;
+    end = start;
+    while (end < ed->len && ed->buf[end] != ' ' && ed->buf[end] != '\t')
+        end++;
+    if (end == start || end - start >= sizeof(name))
+        return;
+    memcpy(name, ed->buf + start, end - start);
+    name[end - start] = 0;
+    len = syntax_lookup(name, ed->syntax, sizeof(ed->syntax));
+    while (len > 0 && utf8_columns(ed->syntax, len) > ed->cols - 1)
+        len = utf8_prev(ed->syntax, len);
+    ed->syntax[len] = 0;
+    ed->syntax_len = len;
 }
 
 /* ~ is the home directory (as in cd) and / is \ on Windows, so the same
@@ -2715,6 +3640,7 @@ static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
     int cur = ed->prompt_cols + utf8_columns(ed->buf, ed->cursor);
 
     editor_update_suggestion(ed);
+    editor_update_syntax(ed);
     editor_menu_sync(ed);
     wrap_pos(ed->drawn_abs, ed->cols, &old_row, &old_col);
     {
@@ -2749,15 +3675,30 @@ static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
     below = ed->rows - prompt_row - end_row - 1;
     {
         int extra = editor_draw_menu(ed, below);
-        /* Column where the painted frame really ends: the list's last row
-         * when one was drawn, else the line plus the ghost text after it. */
-        int last_row = end_row + extra;
-        int last_col = extra
-                           ? ed->menu.last_col
-                           : end_col + (ed->suggestion_len
-                                            ? utf8_columns(ed->suggestion,
-                                                           ed->suggestion_len)
-                                            : 0);
+        int footer = 0;
+        int last_row;
+        int last_col;
+
+        /* The usage hint sits under the line, never under the list: the
+         * list rows are repainted in place and must stay the last thing
+         * drawn. Only one row is used, and only when one is free. */
+        if (!ed->menu.open && ed->syntax_len && below - extra >= 1) {
+            sink_write(ed->out, "\r\n\x1b[90m");
+            sink_raw(ed->out, ed->syntax, ed->syntax_len);
+            sink_write(ed->out, "\x1b[0m");
+            footer = 1;
+        }
+        /* Column where the painted frame really ends: the hint's row, the
+         * list's last row, or the line plus the ghost text after it. */
+        last_row = end_row + extra + footer;
+        last_col = footer
+                       ? utf8_columns(ed->syntax, ed->syntax_len)
+                       : extra
+                             ? ed->menu.last_col
+                             : end_col + (ed->suggestion_len
+                                              ? utf8_columns(ed->suggestion,
+                                                             ed->suggestion_len)
+                                              : 0);
 
         sink_write(ed->out, "\x1b[J");
         /* Relative moves only: going through column 0 (CR) made the cursor
@@ -2814,14 +3755,12 @@ static void editor_menu_repaint(line_editor *ed)
     editor_frame_close(&frame, ed);
 }
 
+/* Shows the cancel the way the shells do: ^C right after the text, then a
+ * fresh line; whatever was drawn below (ghost, list) is erased. The prompt
+ * and the typed text stay on screen. */
 static void editor_cancel_display(line_editor *ed)
 {
-    int row, col;
-
-    wrap_pos(ed->drawn_abs, ed->cols, &row, &col);
-    if (row > 0)
-        sink_printf(ed->out, "\x1b[%dA", row);
-    sink_write(ed->out, "\r\x1b[J^C\r\n");
+    sink_write(ed->out, "\x1b[J^C\r\n");
     ed->drawn_abs = 0;
 }
 
@@ -2885,6 +3824,80 @@ static void editor_insert(line_editor *ed, const char *text, size_t len)
     memcpy(ed->buf + ed->cursor, text, len);
     ed->len += len;
     ed->cursor += len;
+}
+
+/* Clipboard text as UTF-8. False when the clipboard has no text. */
+static bool clipboard_read(char *out, size_t cap)
+{
+    HANDLE data;
+    const wchar_t *text;
+    bool ok = false;
+
+    if (!OpenClipboard(NULL))
+        return false;
+    data = GetClipboardData(CF_UNICODETEXT);
+    if (data) {
+        text = GlobalLock(data);
+        if (text) {
+            ok = WideCharToMultiByte(CP_UTF8, 0, text, -1, out, (int)cap, NULL,
+                                     NULL) > 0;
+            GlobalUnlock(data);
+        }
+    }
+    CloseClipboard();
+    return ok;
+}
+
+/* Ctrl+V: insert the clipboard at the cursor. Everything after the first
+ * line goes into the paste stash, so the following lines run in order like
+ * a pasted block. */
+static void editor_paste(line_editor *ed, const char *prompt)
+{
+    char text[4096];
+    size_t len = 0;
+    size_t i;
+    size_t used;
+    bool first = true;
+
+    if (!clipboard_read(text, sizeof(text)))
+        return;
+    /* One line break shape, and no control bytes the editor cannot show. */
+    for (i = 0; text[i] && len + 1 < sizeof(text); i++) {
+        unsigned char c = (unsigned char)text[i];
+
+        if (c == '\r') {
+            if (text[i + 1] == '\n')
+                i++;
+            text[len++] = '\n';
+        } else if (c == '\t' || c == '\n' || c >= 0x20) {
+            text[len++] = (char)c;
+        }
+    }
+    text[len] = 0;
+    if (len == 0)
+        return;
+
+    used = 0;
+    for (;;) {
+        size_t end = used;
+
+        while (end < len && text[end] != '\n')
+            end++;
+        if (end > used) {
+            if (first) {
+                editor_insert(ed, text + used, end - used);
+                first = false;
+            } else if (stash_len + (end - used) + 1 < sizeof(stash)) {
+                memcpy(stash + stash_len, text + used, end - used);
+                stash_len += end - used;
+                stash[stash_len++] = '\n';
+            }
+        }
+        if (end >= len)
+            break;
+        used = end + 1;
+    }
+    editor_redraw(ed, prompt, false);
 }
 
 static size_t editor_word_left(const line_editor *ed)
@@ -3844,9 +4857,11 @@ static edit_action editor_feed(line_editor *ed, const char *prompt,
         return EDIT_NONE;
     }
     /* Space takes the highlighted entry too (fish does the same), so the
-     * selection lands in the line without running anything. A space with
-     * no list is just a space. */
-    if (byte == ' ' && ed->menu.open) {
+     * selection lands in the line without running anything. Only once
+     * Up/Down really highlighted one: a list that opened by itself must
+     * not turn a space into a silent guess. A space with no highlight (or
+     * no list) is just a space. */
+    if (byte == ' ' && ed->menu.open && ed->menu.moved) {
         editor_menu_complete(ed, prompt);
         return EDIT_NONE;
     }
@@ -3868,12 +4883,44 @@ static edit_action editor_feed(line_editor *ed, const char *prompt,
             editor_redraw(ed, prompt, false);
         }
         return EDIT_NONE;
+    case 0x02: /* Ctrl+B: left */
+        editor_escape_key(ed, "", 'D', prompt);
+        return EDIT_NONE;
     case 0x05: /* Ctrl+E */
         if (ed->cursor != ed->len) {
             ed->cursor = ed->len;
             editor_redraw(ed, prompt, false);
         }
         return EDIT_NONE;
+    case 0x06: /* Ctrl+F: right */
+        editor_escape_key(ed, "", 'C', prompt);
+        return EDIT_NONE;
+    case 0x0e: /* Ctrl+N: next history entry, or down the list */
+        editor_escape_key(ed, "", 'B', prompt);
+        return EDIT_NONE;
+    case 0x10: /* Ctrl+P: previous history entry, or up the list */
+        editor_escape_key(ed, "", 'A', prompt);
+        return EDIT_NONE;
+    case 0x14: { /* Ctrl+T: transpose the characters around the cursor */
+        size_t mid;
+        size_t left;
+        size_t right;
+        size_t first;
+        char pair[8];
+
+        if (ed->len < 2 || ed->cursor == 0)
+            return EDIT_NONE;
+        mid = ed->cursor < ed->len ? ed->cursor
+                                   : utf8_prev(ed->buf, ed->len);
+        left = utf8_prev(ed->buf, mid);
+        right = mid < ed->len ? utf8_step(ed->buf, ed->len, mid) : ed->len;
+        first = right - mid;
+        memcpy(pair, ed->buf + mid, first);
+        memcpy(pair + first, ed->buf + left, mid - left);
+        if (editor_replace(ed, left, right, pair, first + (mid - left)))
+            editor_redraw(ed, prompt, false);
+        return EDIT_NONE;
+    }
     case 0x0b: /* Ctrl+K */
         if (ed->cursor < ed->len) {
             ed->len = ed->cursor;
@@ -3887,6 +4934,9 @@ static edit_action editor_feed(line_editor *ed, const char *prompt,
             editor_redraw(ed, prompt, false);
         }
         return EDIT_NONE;
+    case 0x16: /* Ctrl+V */
+        editor_paste(ed, prompt);
+        return EDIT_NONE;
     case 0x17: /* Ctrl+W */
         if (ed->cursor > 0) {
             size_t target = editor_word_left(ed);
@@ -3898,8 +4948,17 @@ static edit_action editor_feed(line_editor *ed, const char *prompt,
         }
         return EDIT_NONE;
     case 0x04: /* Ctrl+D */
-        if (ed->len == 0)
+        if (ed->cursor < ed->len) {
+            editor_delete(ed, ed->cursor,
+                          utf8_step(ed->buf, ed->len, ed->cursor));
+            editor_redraw(ed, prompt, false);
+        } else if (ed->len == 0) {
             editor_beep(ed);
+        }
+        return EDIT_NONE;
+    case 0x0c: /* Ctrl+L: clear the screen, keep the line */
+        sink_write(ed->out, "\x1b[2J\x1b[H");
+        editor_redraw(ed, prompt, true);
         return EDIT_NONE;
     default:
         break;
@@ -3910,8 +4969,37 @@ static edit_action editor_feed(line_editor *ed, const char *prompt,
 
         editor_insert(ed, &ch, 1);
         editor_redraw(ed, prompt, false);
+    } else {
+        /* An unbound control key: show it the way the console would
+         * ("^T") instead of swallowing it. */
+        char shown[2] = { '^', (char)(byte + 0x40) };
+
+        editor_insert(ed, shown, 2);
+        editor_redraw(ed, prompt, false);
     }
     return EDIT_NONE;
+}
+
+/* Back to a fresh prompt after Ctrl+C without leaving read_line: the rest
+ * of the same input chunk belongs to the new line. */
+static void editor_restart(line_editor *ed)
+{
+    ed->len = 0;
+    ed->cursor = 0;
+    ed->buf[0] = 0;
+    ed->esc_state = 0;
+    ed->esc_len = 0;
+    ed->seq_have = 0;
+    ed->seq_need = 0;
+    ed->tab_armed = false;
+    ed->suggestion_len = 0;
+    ed->suggestion_dismissed = false;
+    ed->hist_index = router_history_count;
+    ed->menu.open = false;
+    ed->menu.count = 0;
+    ed->menu.len_seen = (size_t)-1;
+    ed->menu.cursor_seen = (size_t)-1;
+    ed->drawn_abs = ed->prompt_cols;
 }
 
 static int read_line(sink *out, rice_console *console, const char *prompt,
@@ -4000,8 +5088,12 @@ static int read_line(sink *out, rice_console *console, const char *prompt,
 
             action = editor_feed(&ed, prompt, byte);
             if (action == EDIT_CANCEL) {
+                /* Every Ctrl+C shows its ^C and a fresh prompt, like the
+                 * shells: keep processing the rest of the chunk. */
                 editor_cancel_display(&ed);
-                return 0;
+                editor_restart(&ed);
+                sink_printf(out, "\x1b[36m%s\x1b[0m", prompt);
+                continue;
             }
             if (action == EDIT_NAVIGATE) {
                 /* The directory already changed; the router prints the
@@ -4023,12 +5115,13 @@ static int read_line(sink *out, rice_console *console, const char *prompt,
                     editor_redraw(&ed, prompt, false);
                 }
                 /* The ghost text is on screen but not in the buffer: erase
-                 * it so the submitted line shows exactly what will run. */
+                 * it so the submitted line shows exactly what will run, and
+                 * clear the usage hint row under the line. */
                 if (ed.suggestion_len) {
                     ed.suggestion_len = 0;
                     sink_write(out, "\x1b[K");
                 }
-                sink_write(out, "\r\n");
+                sink_write(out, "\r\n\x1b[J");
                 if (action == EDIT_SUBMIT_CR && next < (size_t)got &&
                     chunk[next] == '\n') {
                     next++;
@@ -4157,9 +5250,13 @@ static int dispatch(sink *out, const char *line)
 
 static BOOL WINAPI router_ctrl_handler(DWORD type)
 {
-    /* Ctrl+C belongs to the running command, not to rice. */
-    if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT)
+    /* Ctrl+C belongs to the running command, not to rice: the console
+     * passes it on, and foreground_ctrl_c stops the command's tree when
+     * the user presses it again. */
+    if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT) {
+        foreground_ctrl_c();
         return TRUE;
+    }
     return FALSE;
 }
 
@@ -4300,6 +5397,9 @@ int rice_router_run(rice_console *console, bool banner)
         start_cwd[0] = 0;
     history_load();
     usage_load();
+    syntax_load();
+    syntax_seed();
+    foreground_lock_init();
     SetConsoleCtrlHandler(router_ctrl_handler, TRUE);
     if (banner)
         sink_printf(&out,
@@ -4325,6 +5425,11 @@ int rice_router_run(rice_console *console, bool banner)
             int code = dispatch(&out, line);
             bool ok = code == 0;
 
+            /* The command exists now: queue its usage probe in the
+             * background so the next line can show the hint. */
+            if (code != RICE_ROUTER_EXIT)
+                syntax_note(line, (size_t)len);
+
             /* Failed lines stay recallable (Up/Down) but are marked so they
              * are never suggested again. */
             if (code != RICE_ROUTER_EXIT) {
@@ -4339,6 +5444,7 @@ int rice_router_run(rice_console *console, bool banner)
     }
 
     session_close();
+    syntax_shutdown();
     /* The submitted line already ended with a newline; only finish the row
      * when something was printed without one. */
     if (rice_console_column(console) > 0)

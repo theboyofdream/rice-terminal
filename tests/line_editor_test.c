@@ -1373,16 +1373,29 @@ int main(void)
         path[RICE_ARRAY_LEN(path) - 1] = 0;
         file = _wfopen(path, L"wb");
         if (file) {
-            fputs("[prompt]\nmenu_rows = 3\nfuzzy = off\n"
+            fputs("[prompt]\nmenu_rows = 3\nfuzzy = off\nformat = %cwd%$\n"
+                  "[history]\nmax = 4\ndedupe = off\n"
+                  "[syntax]\ntimeout_ms = 250\nskip = nope\n"
+                  "[completion]\nhidden = on\n"
                   "[theme]\nprompt = 35\n"
-                  "[shell]\ncmd = C:\\bin\\cmd.exe\n", file);
+                  "[shell]\ncmd = C:\\bin\\cmd.exe\n"
+                  "[cursor]\nshape = underline\nblink_ms = 0\nenabled = on\n"
+                  "theme = minimal\nscale = 1.5\n"
+                  "[cursor.overrides]\ndefault = arrow.cur\ntext = ibeam.ani\n", file);
             fclose(file);
         }
         rice_config_load(&cfg);
         if (cfg.menu_rows != 3 || cfg.fuzzy || !cfg.syntax ||
             strcmp(cfg.color_prompt, "35") != 0 ||
             strcmp(cfg.cmd_shell, "C:\\bin\\cmd.exe") != 0 ||
-            cfg.zoom != 100) {
+            cfg.zoom != 100 || strcmp(cfg.cursor_shape, "underline") != 0 ||
+            cfg.blink_ms != 0 || strcmp(cfg.prompt_format, "%cwd%$") != 0 ||
+            cfg.history_max != 4 || cfg.history_dedupe ||
+            cfg.probe_timeout_ms != 250 || strcmp(cfg.syntax_skip, "nope") != 0 ||
+            !cfg.show_hidden || !cfg.cursor_enabled ||
+            strcmp(cfg.cursor_theme, "minimal") != 0 || cfg.cursor_scale != 1.5 ||
+            strcmp(cfg.cursor_default, "arrow.cur") != 0 ||
+            strcmp(cfg.cursor_text, "ibeam.ani") != 0 || cfg.cursor_link[0]) {
             printf("FAIL %-44s rows %d fuzzy %d prompt %s cmd %s\n",
                    "config file parsed", cfg.menu_rows, cfg.fuzzy,
                    cfg.color_prompt, cfg.cmd_shell);
@@ -1531,6 +1544,157 @@ int main(void)
         }
         router_config.cmd_extra[0] = 0;
         router_config.pwsh_extra[0] = 0;
+    }
+
+    /* cursor style: shape and blink map to DECSCUSR parameters */
+    {
+        int block_blink, block_steady, under_steady, under_blink, bar_blink;
+
+        strcpy(router_config.cursor_shape, "block");
+        router_config.blink_ms = 530;
+        block_blink = cursor_style_param();
+        router_config.blink_ms = 0;
+        block_steady = cursor_style_param();
+        strcpy(router_config.cursor_shape, "underline");
+        under_steady = cursor_style_param();
+        router_config.blink_ms = 530;
+        under_blink = cursor_style_param();
+        strcpy(router_config.cursor_shape, "bar");
+        bar_blink = cursor_style_param();
+        strcpy(router_config.cursor_shape, "block");
+        router_config.blink_ms = 530;
+        if (block_blink != 1 || block_steady != 2 || under_steady != 4 ||
+            under_blink != 3 || bar_blink != 5) {
+            printf("FAIL %-44s %d %d %d %d %d\n", "cursor style parameters",
+                   block_blink, block_steady, under_steady, under_blink,
+                   bar_blink);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "cursor style parameters");
+        }
+    }
+
+    /* prompt format segments */
+    {
+        char text[256];
+
+        strcpy(router_config.prompt_format, "%cwd%> ");
+        if (!rice_router_prompt_text(text, sizeof(text)) ||
+            strlen(text) < 2 ||
+            strcmp(text + strlen(text) - 2, "> ") != 0) {
+            printf("FAIL %-44s got \"%s\"\n", "prompt default format", text);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "prompt default format");
+        }
+        strcpy(router_config.prompt_format, "%exit%%dur%%git%%nope%");
+        strcpy(router_last_exit, "7");
+        router_last_ms = 1500;
+        rice_router_prompt_text(text, sizeof(text));
+        strcpy(router_last_exit, "0");
+        router_last_ms = 0;
+        strcpy(router_config.prompt_format, "%cwd%> ");
+        if (strcmp(text, "[7] 1.5s %nope%") != 0) {
+            printf("FAIL %-44s got \"%s\"\n", "prompt segments", text);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "prompt segments");
+        }
+    }
+
+    /* history toggles: dedupe off and failed lines suggested */
+    {
+        char suffix[64];
+
+        router_config.history_dedupe = false;
+        router_history_count = 0;
+        router_history_add("dup", 3, true);
+        router_history_add("dup", 3, true);
+        router_config.history_dedupe = true;
+        router_history_count = 0;
+        router_history_add("bad one", 7, false);
+        router_config.suggest_failed = true;
+        if (router_history_count != 1 ||
+            router_history_suggest("bad", 3, suffix, sizeof(suffix)) == 0) {
+            printf("FAIL %-44s count %d\n", "history toggles",
+                   (int)router_history_count);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "history toggles");
+        }
+        router_config.suggest_failed = false;
+        router_history_count = 0;
+    }
+
+    /* multi-line paste with confirmation: the next line is prefilled */
+    {
+        char got[64];
+        sink out = { (rice_console *)1, NULL, 0, true };
+
+        router_config.confirm_multiline = true;
+        stash_len = 0;
+        swallow_lf = false;
+        script = "one\r\ntwo\r\n";
+        script_len = strlen(script);
+        script_pos = 0;
+        timeout_at = (size_t)-1;
+        chunk_limit = 0;
+        captured_len = 0;
+        captured[0] = 0;
+        memset(got, 0, sizeof(got));
+        read_line(&out, (rice_console *)1, "C:\\t> ", got, sizeof(got));
+        script = "!\r";
+        script_len = 2;
+        script_pos = 0;
+        memset(got, 0, sizeof(got));
+        read_line(&out, (rice_console *)1, "C:\\t> ", got, sizeof(got));
+        router_config.confirm_multiline = false;
+        if (strcmp(got, "two!") != 0) {
+            printf("FAIL %-44s got \"%s\"\n", "pasted line is prefilled", got);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "pasted line is prefilled");
+        }
+    }
+
+    /* kill_presses = 1 stops an attached child on the first Ctrl+C */
+    {
+        router_config.kill_presses = 1;
+        if (!foreground_exits(false, 1, 2000)) {
+            printf("FAIL %-44s\n", "one press is enough when configured");
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "one press is enough when configured");
+        }
+        router_config.kill_presses = 2;
+    }
+
+    /* hidden entries are only listed on request */
+    {
+        wchar_t p[MAX_PATH];
+        dir_menu menu;
+        int hidden_off;
+        int hidden_on;
+
+        _snwprintf(p, MAX_PATH, L"%s\\zzhidden.txt", root);
+        p[MAX_PATH - 1] = 0;
+        touch(p);
+        SetFileAttributesW(p, FILE_ATTRIBUTE_HIDDEN);
+        enter(L"");
+        dir_menu_update(&menu, L"zzhidden");
+        hidden_off = menu.count;
+        router_config.show_hidden = true;
+        dir_menu_update(&menu, L"zzhidden");
+        hidden_on = menu.count;
+        router_config.show_hidden = false;
+        DeleteFileW(p);
+        if (hidden_off != 0 || hidden_on != 1) {
+            printf("FAIL %-44s off %d on %d\n", "hidden files follow config",
+                   hidden_off, hidden_on);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "hidden files follow config");
+        }
     }
 
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "PASSED", failures,

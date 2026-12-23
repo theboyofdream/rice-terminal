@@ -12,6 +12,7 @@
 #define WIN32_LEAN_AND_MEAN
 
 #include "rice/config.h"
+#include "rice/cursor.h"
 #include "rice/pty.h"
 #include "rice/rice.h"
 #include "rice/router.h"
@@ -49,6 +50,12 @@
 #define GUI_ZOOM_MIN 50
 #define GUI_ZOOM_MAX 400
 
+/* Cursor shapes, from config.ini [cursor] shape. */
+#define GUI_CURSOR_BLOCK 0
+#define GUI_CURSOR_UNDERLINE 1
+#define GUI_CURSOR_BAR 2
+#define GUI_CURSOR_THICKNESS 2
+
 typedef struct {
     HWND hwnd;
     rice_term *term;
@@ -73,6 +80,9 @@ typedef struct {
     bool ready;
     bool focused;
     bool cursor_on;
+    int cursor_shape; /* GUI_CURSOR_* */
+    int blink_ms;     /* 0 = steady */
+    rice_cursors cursors; /* mouse cursor theme */
     bool closing;
     bool running;
     bool ctrl_down;
@@ -1550,8 +1560,15 @@ static void paint(gui_app *app, HDC target)
             box.top = GUI_PAD + cy * app->cell_h;
             box.right = box.left + cells * app->cell_w;
             box.bottom = box.top + app->cell_h;
+            if (app->cursor_shape == GUI_CURSOR_BAR)
+                box.right = box.left + GUI_CURSOR_THICKNESS;
+            else if (app->cursor_shape == GUI_CURSOR_UNDERLINE)
+                box.top = box.bottom - GUI_CURSOR_THICKNESS;
             FillRect(app->mem_dc, &box, app->cursor_brush);
-            if (cell && cell->codepoint) {
+            /* Only a block covers the glyph; bar and underline leave it
+             * readable as already drawn. */
+            if (app->cursor_shape == GUI_CURSOR_BLOCK && cell &&
+                cell->codepoint) {
                 wchar_t glyph[4];
                 int used = append_codepoint(glyph, cell->codepoint);
                 uint32_t fg, bg;
@@ -1794,7 +1811,16 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam,
 
             rice_config_load(&config);
             app->zoom = config.zoom > 0 ? config.zoom : GUI_ZOOM_DEFAULT;
+            app->blink_ms = config.blink_ms;
+            if (_stricmp(config.cursor_shape, "underline") == 0)
+                app->cursor_shape = GUI_CURSOR_UNDERLINE;
+            else if (_stricmp(config.cursor_shape, "bar") == 0 ||
+                     _stricmp(config.cursor_shape, "line") == 0)
+                app->cursor_shape = GUI_CURSOR_BAR;
+            else
+                app->cursor_shape = GUI_CURSOR_BLOCK;
         }
+        rice_cursors_load(&app->cursors);
         create_fonts(app);
         return 0;
     }
@@ -2063,9 +2089,40 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam,
         }
         DestroyWindow(hwnd);
         return 0;
+    case WM_SETCURSOR:
+        if (app && LOWORD(lparam) == HTCLIENT) {
+            HCURSOR cursor = rice_cursors_get(&app->cursors, RICE_CURSOR_TEXT);
+
+            if (!cursor)
+                cursor = rice_cursors_get(&app->cursors, RICE_CURSOR_DEFAULT);
+            if (cursor) {
+                SetCursor(cursor);
+                return TRUE;
+            }
+        } else if (app) {
+            /* Resize borders keep the system cursors unless a theme maps
+             * one: DefWindowProc below picks the right direction. */
+            HCURSOR cursor = rice_cursors_get(&app->cursors, RICE_CURSOR_RESIZE);
+
+            if (cursor && LOWORD(lparam) >= HTLEFT &&
+                LOWORD(lparam) <= HTBOTTOMRIGHT) {
+                SetCursor(cursor);
+                return TRUE;
+            }
+        }
+        break;
+    case WM_ACTIVATE:
+        /* Config reload without a restart: re-read the theme whenever the
+         * window comes back. */
+        if (app && LOWORD(wparam) != WA_INACTIVE) {
+            SetCursor(NULL);
+            rice_cursors_load(&app->cursors);
+        }
+        break;
     case WM_DESTROY:
         KillTimer(hwnd, TIMER_CURSOR);
         if (app) {
+            rice_cursors_free(&app->cursors);
             release_backbuffer(app);
             release_fonts(app);
             if (app->bg_brush)
@@ -2174,7 +2231,8 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line,
                    " \xc2\xb7 cmd + pwsh \xc2\xb7 exit to leave\x1b[0m\r\n");
     gui_show_prompt(app);
     app->ready = true;
-    SetTimer(hwnd, TIMER_CURSOR, 530, NULL);
+    if (app->blink_ms > 0)
+        SetTimer(hwnd, TIMER_CURSOR, (UINT)app->blink_ms, NULL);
 
     while (GetMessageW(&message, NULL, 0, 0) > 0) {
         TranslateMessage(&message);

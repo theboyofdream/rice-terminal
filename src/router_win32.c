@@ -686,10 +686,10 @@ static void foreground_ctrl_c(void)
     EnterCriticalSection(&foreground_lock);
     if (foreground.armed) {
         if (foreground.force)
-            foreground.ctrl_count = 2;
+            foreground.ctrl_count = 100; /* the first press is enough */
         else
             foreground.ctrl_count++;
-        if (foreground.ctrl_count >= 2) {
+        if (foreground.ctrl_count >= router_cfg()->kill_presses) {
             if (foreground.job)
                 TerminateJobObject(foreground.job, 130);
             if (foreground.process)
@@ -969,7 +969,8 @@ static int run_attached(sink *out, const wchar_t *command_line,
         while (WaitForSingleObject(process.hProcess, 250) == WAIT_TIMEOUT) {
             /* Two Ctrl+C records in the buffer (see ctrl_c_pending): the
              * first is left to the child, the second stops its tree. */
-            if (rice_console_ctrl_c_pending(out->console) >= 2) {
+            if (rice_console_ctrl_c_pending(out->console) >=
+                router_cfg()->kill_presses) {
                 if (job)
                     TerminateJobObject(job, 130);
                 else
@@ -1919,7 +1920,9 @@ static int session_read(sink *out)
             break; /* drained, and the session is gone */
         /* Two Ctrl+C records in the prompt's buffer: stop the session. It
          * is restarted for the next PowerShell command. */
-        if (out->console && rice_console_ctrl_c_pending(out->console) >= 2) {
+        if (out->console &&
+            rice_console_ctrl_c_pending(out->console) >=
+                router_cfg()->kill_presses) {
             if (session.job)
                 TerminateJobObject(session.job, 130);
             else
@@ -2303,7 +2306,6 @@ static bool is_drive_change(const char *line)
  * prompt, so a resize mid-line is not tracked; tokens are whitespace
  * delimited, so quoted paths with spaces are not completed. */
 
-#define RICE_ROUTER_HISTORY_MAX 32
 #define RICE_ROUTER_HISTORY_LINE 1024
 #define RICE_SYNTAX_LINE 192
 
@@ -2415,10 +2417,34 @@ static int utf8_columns(const char *text, size_t len)
 /* session history                                                   */
 /* ---------------------------------------------------------------- */
 
-static char router_history[RICE_ROUTER_HISTORY_MAX][RICE_ROUTER_HISTORY_LINE];
+static char (*router_history)[RICE_ROUTER_HISTORY_LINE];
 /* Failed commands are recalled with Up/Down but never suggested. */
-static bool router_history_failed[RICE_ROUTER_HISTORY_MAX];
+static bool *router_history_failed;
+static size_t router_history_max;
 static size_t router_history_count;
+
+/* The ring size comes from config; allocate it once. */
+static bool history_ensure(void)
+{
+    size_t want;
+
+    if (router_history)
+        return true;
+    want = (size_t)router_cfg()->history_max;
+    if (want < 1)
+        want = 1;
+    router_history = calloc(want, sizeof(*router_history));
+    router_history_failed = calloc(want, sizeof(*router_history_failed));
+    if (!router_history || !router_history_failed) {
+        free(router_history);
+        free(router_history_failed);
+        router_history = NULL;
+        router_history_failed = NULL;
+        return false;
+    }
+    router_history_max = want;
+    return true;
+}
 
 /* On-disk history, so completion and suggestions survive a restart. The
  * file grows by appends and is rewritten from the ring when it gets big.
@@ -2432,23 +2458,11 @@ static size_t history_bytes;
 
 static bool router_history_add(const char *line, size_t len, bool ok);
 
-static bool config_dir_path(wchar_t *out, size_t cap)
-{
-    wchar_t local[1024];
-
-    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", local,
-                                 RICE_ARRAY_LEN(local)))
-        return false;
-    _snwprintf(out, cap, L"%s\\rice\\config", local);
-    out[cap - 1] = 0;
-    return true;
-}
-
 static bool history_file_path(wchar_t *out, size_t cap)
 {
     wchar_t dir[1024];
 
-    if (!config_dir_path(dir, RICE_ARRAY_LEN(dir)))
+    if (!rice_config_dir(dir, RICE_ARRAY_LEN(dir)))
         return false;
     _snwprintf(out, cap, L"%s\\history", dir);
     out[cap - 1] = 0;
@@ -2515,7 +2529,7 @@ static void history_append(const char *line, size_t len, bool ok)
 
     if (history_loading)
         return;
-    if (!config_dir_path(dir, RICE_ARRAY_LEN(dir)) ||
+    if (!rice_config_dir(dir, RICE_ARRAY_LEN(dir)) ||
         !history_file_path(path, RICE_ARRAY_LEN(path)))
         return;
     SHCreateDirectoryExW(NULL, dir, NULL);
@@ -2558,7 +2572,9 @@ static bool history_reload(void)
     if (size == (unsigned long long)history_bytes)
         return false;
     router_history_count = 0;
-    memset(router_history_failed, 0, sizeof(router_history_failed));
+    if (router_history_failed)
+        memset(router_history_failed, 0,
+               router_history_max * sizeof(*router_history_failed));
     history_loaded = false;
     history_bytes = 0;
     history_load();
@@ -2572,6 +2588,8 @@ static bool router_history_add(const char *line, size_t len, bool ok)
 {
     size_t i;
 
+    if (!history_ensure())
+        return false;
     if (len == 0 || len >= RICE_ROUTER_HISTORY_LINE)
         return false;
     for (i = 0; i < len; i++)
@@ -2579,14 +2597,14 @@ static bool router_history_add(const char *line, size_t len, bool ok)
             break;
     if (i == len)
         return false;
-    if (router_history_count > 0 &&
+    if (router_cfg()->history_dedupe && router_history_count > 0 &&
         strcmp(router_history[router_history_count - 1], line) == 0)
         return false;
-    if (router_history_count == RICE_ROUTER_HISTORY_MAX) {
+    if (router_history_count == router_history_max) {
         memmove(router_history[0], router_history[1],
-                (RICE_ROUTER_HISTORY_MAX - 1) * RICE_ROUTER_HISTORY_LINE);
+                (router_history_max - 1) * RICE_ROUTER_HISTORY_LINE);
         memmove(router_history_failed, router_history_failed + 1,
-                (RICE_ROUTER_HISTORY_MAX - 1) * sizeof(bool));
+                (router_history_max - 1) * sizeof(*router_history_failed));
         router_history_count--;
     }
     memcpy(router_history[router_history_count], line, len);
@@ -2622,7 +2640,7 @@ static size_t router_history_suggest(const char *line, size_t len, char *out,
         size_t suffix_len;
         size_t k;
 
-        if (router_history_failed[i - 1])
+        if (router_history_failed[i - 1] && !router_cfg()->suggest_failed)
             continue;
         if (entry_len <= len)
             continue;
@@ -2690,7 +2708,6 @@ static void editor_update_suggestion(line_editor *ed)
 #define RICE_SYNTAX_FILE_MAX (64 * 1024)
 #define RICE_SYNTAX_HEADER "rice-syntax 1"
 #define RICE_SYNTAX_CAPTURE 2048
-#define RICE_SYNTAX_TIMEOUT 400
 #define RICE_SYNTAX_PWSH_TIMEOUT 3000
 
 typedef struct {
@@ -2782,7 +2799,7 @@ static bool syntax_file_path(wchar_t *out, size_t cap)
 {
     wchar_t dir[1024];
 
-    if (!config_dir_path(dir, RICE_ARRAY_LEN(dir)))
+    if (!rice_config_dir(dir, RICE_ARRAY_LEN(dir)))
         return false;
     _snwprintf(out, cap, L"%s\\syntax", dir);
     out[cap - 1] = 0;
@@ -2797,7 +2814,7 @@ static void syntax_save_all(void)
     FILE *file;
     size_t i;
 
-    if (!config_dir_path(dir, RICE_ARRAY_LEN(dir)) ||
+    if (!rice_config_dir(dir, RICE_ARRAY_LEN(dir)) ||
         !syntax_file_path(path, RICE_ARRAY_LEN(path)))
         return;
     SHCreateDirectoryExW(NULL, dir, NULL);
@@ -2826,7 +2843,7 @@ static void syntax_save_entry(const char *name, const char *syntax,
     FILE *file;
     bool fresh;
 
-    if (!config_dir_path(dir, RICE_ARRAY_LEN(dir)) ||
+    if (!rice_config_dir(dir, RICE_ARRAY_LEN(dir)) ||
         !syntax_file_path(path, RICE_ARRAY_LEN(path)))
         return;
     SHCreateDirectoryExW(NULL, dir, NULL);
@@ -3169,6 +3186,12 @@ static size_t syntax_capture(const wchar_t *command_line, UINT codepage,
     }
 }
 
+/* Probe deadline from config. */
+static DWORD syntax_timeout(void)
+{
+    return (DWORD)router_cfg()->probe_timeout_ms;
+}
+
 /* One probe: capture, decode, keep any flags and extract the usage line.
  * True when a usage line was found. */
 static bool syntax_probe_line(const wchar_t *command_line, const char *name,
@@ -3233,7 +3256,7 @@ static void syntax_probe(const char *name, char *out, size_t cap, char *flags,
         _snwprintf(command, RICE_ARRAY_LEN(command), L"\"%ls\" /?",
                    cmd_shell());
         command[RICE_ARRAY_LEN(command) - 1] = 0;
-        syntax_probe_line(command, base, GetOEMCP(), RICE_SYNTAX_TIMEOUT, out,
+        syntax_probe_line(command, base, GetOEMCP(), syntax_timeout(), out,
                           cap, flags, flags_cap);
         return;
     }
@@ -3253,13 +3276,13 @@ static void syntax_probe(const char *name, char *out, size_t cap, char *flags,
         _snwprintf(command, RICE_ARRAY_LEN(command), L"\"%ls\" /d /c %ls /?",
                    cmd_shell(), wide);
         command[RICE_ARRAY_LEN(command) - 1] = 0;
-        if (syntax_probe_line(command, base, GetOEMCP(), RICE_SYNTAX_TIMEOUT,
+        if (syntax_probe_line(command, base, GetOEMCP(), syntax_timeout(),
                               out, cap, flags, flags_cap))
             return;
         _snwprintf(command, RICE_ARRAY_LEN(command),
                    L"\"%ls\" /d /c help %ls", cmd_shell(), wide);
         command[RICE_ARRAY_LEN(command) - 1] = 0;
-        syntax_probe_line(command, base, GetOEMCP(), RICE_SYNTAX_TIMEOUT, out,
+        syntax_probe_line(command, base, GetOEMCP(), syntax_timeout(), out,
                           cap, flags, flags_cap);
         return;
     }
@@ -3303,7 +3326,7 @@ static void syntax_probe(const char *name, char *out, size_t cap, char *flags,
                        ladder[k]);
             command[RICE_ARRAY_LEN(command) - 1] = 0;
             if (syntax_probe_line(command, base, GetOEMCP(),
-                                  RICE_SYNTAX_TIMEOUT, out, cap, flags,
+                                  syntax_timeout(), out, cap, flags,
                                   flags_cap))
                 return;
         }
@@ -3453,6 +3476,8 @@ static void syntax_note(const char *line, size_t len)
         return;
     if (_stricmp(name, "exit") == 0 || _stricmp(name, "quit") == 0)
         return;
+    if (config_word(router_cfg()->syntax_skip, name, strlen(name)))
+        return;
     for (i = 0; name[i]; i++) {
         unsigned char c = (unsigned char)name[i];
 
@@ -3529,6 +3554,13 @@ static bool is_directory(const wchar_t *path)
 
     return attributes != INVALID_FILE_ATTRIBUTES &&
            (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+/* Hidden or system entries, unless the config asks for them. */
+static bool entry_hidden(DWORD attributes)
+{
+    return !router_cfg()->show_hidden &&
+           (attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0;
 }
 
 /* Directories and files under the base directory come from the completion
@@ -3633,6 +3665,8 @@ static void menu_add_paths(dir_menu *menu, const wchar_t *text)
     do {
         if (wcscmp(data.cFileName, L".") == 0 ||
             wcscmp(data.cFileName, L"..") == 0)
+            continue;
+        if (entry_hidden(data.dwFileAttributes))
             continue;
         if (_wcsnicmp(data.cFileName, text + split, wcslen(text + split)) != 0)
             continue;
@@ -4529,7 +4563,7 @@ static bool usage_file_path(wchar_t *out, size_t cap)
 {
     wchar_t dir[1024];
 
-    if (!config_dir_path(dir, RICE_ARRAY_LEN(dir)))
+    if (!rice_config_dir(dir, RICE_ARRAY_LEN(dir)))
         return false;
     _snwprintf(out, cap, L"%s\\usage", dir);
     out[cap - 1] = 0;
@@ -4543,7 +4577,7 @@ static void usage_save(void)
     FILE *file;
     size_t i;
 
-    if (!config_dir_path(dir, RICE_ARRAY_LEN(dir)) ||
+    if (!rice_config_dir(dir, RICE_ARRAY_LEN(dir)) ||
         !usage_file_path(path, RICE_ARRAY_LEN(path)))
         return;
     SHCreateDirectoryExW(NULL, dir, NULL);
@@ -4641,7 +4675,7 @@ static bool transitions_file_path(wchar_t *out, size_t cap)
 {
     wchar_t dir[1024];
 
-    if (!config_dir_path(dir, RICE_ARRAY_LEN(dir)))
+    if (!rice_config_dir(dir, RICE_ARRAY_LEN(dir)))
         return false;
     _snwprintf(out, cap, L"%s\\transitions", dir);
     out[cap - 1] = 0;
@@ -4655,7 +4689,7 @@ static void transitions_save(void)
     FILE *file;
     size_t i;
 
-    if (!config_dir_path(dir, RICE_ARRAY_LEN(dir)) ||
+    if (!rice_config_dir(dir, RICE_ARRAY_LEN(dir)) ||
         !transitions_file_path(path, RICE_ARRAY_LEN(path)))
         return;
     SHCreateDirectoryExW(NULL, dir, NULL);
@@ -5069,6 +5103,8 @@ static void editor_complete(line_editor *ed, const char *prompt)
         do {
             if (wcscmp(data.cFileName, L".") == 0 ||
                 wcscmp(data.cFileName, L"..") == 0)
+                continue;
+            if (entry_hidden(data.dwFileAttributes))
                 continue;
             if (leaf_len &&
                 _wcsnicmp(data.cFileName, leaf, leaf_len) != 0)
@@ -5590,11 +5626,14 @@ static int read_line(sink *out, rice_console *console, const char *prompt,
                      char *buf, size_t cap)
 {
     line_editor ed;
+    bool prefilled = false;
 
     if (!console || cap == 0)
         return -1;
 
-    /* Serve anything left over from a pasted multi-line block first. */
+    /* Serve anything left over from a pasted multi-line block first:
+     * returned as a line, or loaded into the next prompt for editing when
+     * the config asks for confirmation. */
     if (stash_len) {
         size_t i;
         size_t take;
@@ -5615,9 +5654,12 @@ static int read_line(sink *out, rice_console *console, const char *prompt,
         memmove(stash, stash + next, stash_len - next);
         stash_len -= next;
         buf[take] = 0;
-        sink_raw(out, buf, take);
-        sink_write(out, "\r\n");
-        return (int)take;
+        if (!router_cfg()->confirm_multiline) {
+            sink_raw(out, buf, take);
+            sink_write(out, "\r\n");
+            return (int)take;
+        }
+        prefilled = true;
     }
 
     memset(&ed, 0, sizeof(ed));
@@ -5639,7 +5681,14 @@ static int read_line(sink *out, rice_console *console, const char *prompt,
     ed.prompt_cols = utf8_columns(prompt, strlen(prompt));
     ed.drawn_abs = ed.prompt_cols;
     ed.hist_index = router_history_count;
-    buf[0] = 0;
+    if (prefilled) {
+        /* A pasted line waiting for its Enter. */
+        ed.len = strlen(buf);
+        ed.cursor = ed.len;
+        sink_raw(out, buf, ed.len);
+    } else {
+        buf[0] = 0;
+    }
 
     /* The empty-line suggestion (what usually follows the last command)
      * has no keystroke to trigger a redraw: paint it now, after the prompt
@@ -5735,25 +5784,147 @@ static int read_line(sink *out, rice_console *console, const char *prompt,
     }
 }
 
+/* Last command result and duration, read by the %exit% and %dur% prompt
+ * segments. */
+static char router_last_exit[16] = "0";
+static DWORD router_last_ms;
+
+static void prompt_add(char *out, size_t cap, size_t *used, const char *text)
+{
+    size_t len = strlen(text);
+
+    if (*used + len >= cap)
+        len = cap - 1 - *used;
+    memcpy(out + *used, text, len);
+    *used += len;
+    out[*used] = 0;
+}
+
+/* "(branch) " for the repository the working directory is in, or empty.
+ * Reads .git\HEAD, walking up to the drive root. */
+static void prompt_git(char *out, size_t cap)
+{
+    wchar_t dir[1024];
+    wchar_t path[1100];
+
+    out[0] = 0;
+    if (!GetCurrentDirectoryW((DWORD)RICE_ARRAY_LEN(dir), dir))
+        return;
+    for (;;) {
+        FILE *file;
+        char line[256];
+
+        _snwprintf(path, RICE_ARRAY_LEN(path), L"%s\\.git\\HEAD", dir);
+        path[RICE_ARRAY_LEN(path) - 1] = 0;
+        file = _wfopen(path, L"rb");
+        if (file) {
+            if (fgets(line, sizeof(line), file)) {
+                char *at = strstr(line, "refs/heads/");
+                size_t len;
+
+                if (at)
+                    at += 11;
+                else
+                    at = line;
+                len = strlen(at);
+                while (len && (at[len - 1] == '\n' || at[len - 1] == '\r'))
+                    len--;
+                if (len > 40)
+                    len = 40;
+                if (len) {
+                    snprintf(out, cap, "(%.*s) ", (int)len, at);
+                    out[cap - 1] = 0;
+                }
+            }
+            fclose(file);
+            return;
+        }
+        {
+            size_t len = wcslen(dir);
+
+            while (len > 0 && dir[len - 1] != L'\\')
+                len--;
+            if (len <= 1)
+                return;
+            dir[len - 1] = 0;
+        }
+    }
+}
+
 bool rice_router_prompt_text(char *buf, size_t cap)
 {
     wchar_t wide[1024];
-    char utf8[4096];
-    size_t used;
+    char cwd[4096];
+    const char *format;
+    size_t used = 0;
 
     if (!buf || cap == 0)
         return false;
     if (!GetCurrentDirectoryW((DWORD)RICE_ARRAY_LEN(wide), wide))
         wcscpy(wide, L"?");
-    if (!utf8_from_wide_buf(wide, utf8, sizeof(utf8)))
-        strcpy(utf8, "?");
-    used = strlen(utf8);
-    if (used + 3 > cap)
-        return false;
-    memcpy(buf, utf8, used);
-    buf[used++] = '>';
-    buf[used++] = ' ';
-    buf[used] = 0;
+    if (!utf8_from_wide_buf(wide, cwd, sizeof(cwd)))
+        strcpy(cwd, "?");
+    format = router_cfg()->prompt_format;
+    buf[0] = 0;
+    while (*format && used + 1 < cap) {
+        const char *end;
+
+        if (format[0] != '%' || (end = strchr(format + 1, '%')) == NULL) {
+            buf[used++] = *format++;
+            buf[used] = 0;
+            continue;
+        }
+        {
+            size_t token_len = (size_t)(end - format - 1);
+
+            if (token_len == 3 && _strnicmp(format + 1, "cwd", 3) == 0) {
+                prompt_add(buf, cap, &used, cwd);
+            } else if (token_len == 4 &&
+                       _strnicmp(format + 1, "exit", 4) == 0) {
+                if (strcmp(router_last_exit, "0") != 0) {
+                    char text[24];
+
+                    snprintf(text, sizeof(text), "[%s] ", router_last_exit);
+                    prompt_add(buf, cap, &used, text);
+                }
+            } else if (token_len == 3 &&
+                       _strnicmp(format + 1, "dur", 3) == 0) {
+                if (router_last_ms >= 500) {
+                    char text[24];
+
+                    if (router_last_ms < 1000)
+                        snprintf(text, sizeof(text), "%lums ",
+                                 (unsigned long)router_last_ms);
+                    else
+                        snprintf(text, sizeof(text), "%.1fs ",
+                                 (double)router_last_ms / 1000.0);
+                    prompt_add(buf, cap, &used, text);
+                }
+            } else if (token_len == 4 &&
+                       _strnicmp(format + 1, "time", 4) == 0) {
+                SYSTEMTIME now;
+                char text[16];
+
+                GetLocalTime(&now);
+                snprintf(text, sizeof(text), "%02d:%02d ",
+                         (int)now.wHour, (int)now.wMinute);
+                prompt_add(buf, cap, &used, text);
+            } else if (token_len == 3 &&
+                       _strnicmp(format + 1, "git", 3) == 0) {
+                char branch[64];
+
+                prompt_git(branch, sizeof(branch));
+                prompt_add(buf, cap, &used, branch);
+            } else {
+                /* Unknown token: keep it literally. */
+                buf[used++] = '%';
+                buf[used] = 0;
+                format++;
+                continue;
+            }
+        }
+        format = end + 1;
+    }
     return true;
 }
 
@@ -5762,6 +5933,24 @@ static void print_prompt(sink *out, char *text, size_t cap)
     if (!rice_router_prompt_text(text, cap))
         strcpy(text, "> ");
     sink_printf(out, "\x1b[%sm%s\x1b[0m", router_cfg()->color_prompt, text);
+}
+
+/* DECSCUSR parameter for the configured cursor: block 1/2, underline 3/4,
+ * bar 5/6, odd blinks. The host terminal decides the blink rate and may
+ * ignore the shape; rice-gui draws its own cursor. */
+static int cursor_style_param(void)
+{
+    const rice_config *cfg = router_cfg();
+    int base;
+
+    if (_stricmp(cfg->cursor_shape, "underline") == 0)
+        base = 3;
+    else if (_stricmp(cfg->cursor_shape, "bar") == 0 ||
+             _stricmp(cfg->cursor_shape, "line") == 0)
+        base = 5;
+    else
+        base = 1;
+    return cfg->blink_ms > 0 ? base : base + 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -6041,9 +6230,12 @@ int rice_router_exec_io(const char *line, const rice_router_io *io,
 int rice_router_run(rice_console *console, bool banner)
 {
     sink out = { console, NULL, 0, true };
-    char line[4096];
+    size_t line_max = (size_t)router_cfg()->line_max;
+    char *line = malloc(line_max);
     wchar_t start_cwd[1024];
 
+    if (!line)
+        return 1;
     if (!GetCurrentDirectoryW(RICE_ARRAY_LEN(start_cwd), start_cwd))
         start_cwd[0] = 0;
     history_load();
@@ -6062,11 +6254,15 @@ int rice_router_run(rice_console *console, bool banner)
         char prompt[4096];
         int len;
 
+        /* Another rice instance may have appended to the shared history. */
+        history_reload();
         if (out.last && out.last != '\n')
             sink_write(&out, "\r\n");
         print_prompt(&out, prompt, sizeof(prompt));
+        /* Children may change the cursor; every prompt sets it back. */
+        sink_printf(&out, "\x1b[%d q", cursor_style_param());
 
-        len = read_line(&out, console, prompt, line, sizeof(line));
+        len = read_line(&out, console, prompt, line, line_max);
         if (len < 0)
             break;
         if (len == 0)
@@ -6074,8 +6270,13 @@ int rice_router_run(rice_console *console, bool banner)
         usage_record(line, (size_t)len);
 
         {
+            DWORD began = GetTickCount();
             int code = dispatch(&out, line);
             bool ok = code == 0;
+
+            /* What the prompt format may show next time. */
+            router_last_ms = GetTickCount() - began;
+            _snprintf(router_last_exit, sizeof(router_last_exit), "%d", code);
 
             /* The command exists now: queue its usage probe in the
              * background so the next line can show the hint, and remember
@@ -6109,5 +6310,6 @@ int rice_router_run(rice_console *console, bool banner)
     if (!report_cwd_for_wrapper())
         print_exit_hint(&out, start_cwd);
     SetConsoleCtrlHandler(router_ctrl_handler, FALSE);
+    free(line);
     return 0;
 }

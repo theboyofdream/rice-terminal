@@ -11,14 +11,25 @@
 #include <stdlib.h>
 #include <string.h>
 
-static bool config_file_path(wchar_t *out, size_t cap)
+bool rice_config_dir(wchar_t *out, size_t cap)
 {
     wchar_t local[1024];
 
     if (!GetEnvironmentVariableW(L"LOCALAPPDATA", local,
                                  RICE_ARRAY_LEN(local)))
         return false;
-    _snwprintf(out, cap, L"%s\\rice\\config\\config.ini", local);
+    _snwprintf(out, cap, L"%s\\rice\\config", local);
+    out[cap - 1] = 0;
+    return true;
+}
+
+static bool config_file_path(wchar_t *out, size_t cap)
+{
+    wchar_t dir[1024];
+
+    if (!rice_config_dir(dir, RICE_ARRAY_LEN(dir)))
+        return false;
+    _snwprintf(out, cap, L"%s\\config.ini", dir);
     out[cap - 1] = 0;
     return true;
 }
@@ -31,11 +42,22 @@ void rice_config_defaults(rice_config *config)
     config->fuzzy = true;
     config->transitions = true;
     config->menu_rows = 8;
+    strcpy(config->prompt_format, "%cwd%> ");
+    config->line_max = 4096;
+    config->kill_presses = 2;
+    config->history_max = 32;
+    config->history_dedupe = true;
+    config->probe_timeout_ms = 400;
     strcpy(config->color_prompt, "36");
     strcpy(config->color_suggestion, "90");
     strcpy(config->color_menu, "90");
     strcpy(config->color_hint, "90");
     config->zoom = 100;
+    strcpy(config->cursor_shape, "block");
+    config->blink_ms = 530;
+    config->cursor_enabled = true;
+    strcpy(config->cursor_theme, "default");
+    config->cursor_scale = 1.0;
     config->session_journal = true;
 }
 
@@ -159,7 +181,44 @@ void rice_config_load(rice_config *config)
 
                 if (rows > 0 && rows <= 64)
                     config->menu_rows = rows;
+            } else if (strcmp(key, "format") == 0)
+                config_copy(config->prompt_format,
+                            sizeof(config->prompt_format), value);
+            else if (strcmp(key, "line_max") == 0) {
+                int size = atoi(value);
+
+                if (size >= 256 && size <= 65536)
+                    config->line_max = size;
+            } else if (strcmp(key, "confirm_multiline") == 0)
+                config->confirm_multiline = config_flag(value);
+            else if (strcmp(key, "kill_presses") == 0) {
+                int presses = atoi(value);
+
+                if (presses >= 1 && presses <= 10)
+                    config->kill_presses = presses;
             }
+        } else if (strcmp(section, "history") == 0) {
+            if (strcmp(key, "max") == 0) {
+                int entries = atoi(value);
+
+                if (entries >= 1 && entries <= 1024)
+                    config->history_max = entries;
+            } else if (strcmp(key, "dedupe") == 0)
+                config->history_dedupe = config_flag(value);
+            else if (strcmp(key, "failed") == 0)
+                config->suggest_failed = config_flag(value);
+        } else if (strcmp(section, "syntax") == 0) {
+            if (strcmp(key, "timeout_ms") == 0) {
+                int ms = atoi(value);
+
+                if (ms >= 50 && ms <= 10000)
+                    config->probe_timeout_ms = ms;
+            } else if (strcmp(key, "skip") == 0)
+                config_copy(config->syntax_skip, sizeof(config->syntax_skip),
+                            value);
+        } else if (strcmp(section, "completion") == 0) {
+            if (strcmp(key, "hidden") == 0)
+                config->show_hidden = config_flag(value);
         } else if (strcmp(section, "theme") == 0) {
             if (strcmp(key, "prompt") == 0)
                 config_copy(config->color_prompt,
@@ -194,6 +253,39 @@ void rice_config_load(rice_config *config)
                 if (zoom >= 25 && zoom <= 800)
                     config->zoom = zoom;
             }
+        } else if (strcmp(section, "cursor") == 0) {
+            if (strcmp(key, "shape") == 0)
+                config_copy(config->cursor_shape,
+                            sizeof(config->cursor_shape), value);
+            else if (strcmp(key, "blink_ms") == 0) {
+                int ms = atoi(value);
+
+                if (ms >= 0 && ms <= 10000)
+                    config->blink_ms = ms;
+            } else if (strcmp(key, "enabled") == 0)
+                config->cursor_enabled = config_flag(value);
+            else if (strcmp(key, "theme") == 0)
+                config_copy(config->cursor_theme,
+                            sizeof(config->cursor_theme), value);
+            else if (strcmp(key, "scale") == 0) {
+                double scale = atof(value);
+
+                if (scale >= 0.5 && scale <= 4.0)
+                    config->cursor_scale = scale;
+            }
+        } else if (strcmp(section, "cursor.overrides") == 0) {
+            if (strcmp(key, "default") == 0)
+                config_copy(config->cursor_default,
+                            sizeof(config->cursor_default), value);
+            else if (strcmp(key, "text") == 0)
+                config_copy(config->cursor_text,
+                            sizeof(config->cursor_text), value);
+            else if (strcmp(key, "link") == 0)
+                config_copy(config->cursor_link,
+                            sizeof(config->cursor_link), value);
+            else if (strcmp(key, "resize") == 0)
+                config_copy(config->cursor_resize,
+                            sizeof(config->cursor_resize), value);
         } else if (strcmp(section, "session") == 0) {
             if (strcmp(key, "journal") == 0)
                 config->session_journal = config_flag(value);

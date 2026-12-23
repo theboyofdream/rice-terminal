@@ -23,8 +23,9 @@ $ldflags = @('-fuse-ld=lld', '-Wl,--gc-sections', '-s')
 $console = @('src/config_win32.c', 'src/console_win32.c', 'src/install_win32.c',
              'src/main.c', 'src/pty_win32.c', 'src/router_win32.c',
              'src/session_cli_win32.c', 'src/session_win32.c')
-$gui = @('src/config_win32.c', 'src/console_win32.c', 'src/gui_win32.c',
-         'src/pty_win32.c', 'src/router_win32.c', 'src/term.c')
+$gui = @('src/config_win32.c', 'src/console_win32.c', 'src/cursor_win32.c',
+         'src/gui_win32.c', 'src/pty_win32.c', 'src/router_win32.c',
+         'src/term.c')
 
 function Invoke-Clang([string[]]$arguments) {
     & clang @arguments

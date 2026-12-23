@@ -32,8 +32,8 @@ HEADERS     := $(wildcard include/rice/*.h)
 CONSOLE_SRC := src/config_win32.c src/console_win32.c src/install_win32.c \
                src/main.c src/pty_win32.c src/router_win32.c \
                src/session_cli_win32.c src/session_win32.c
-GUI_SRC     := src/config_win32.c src/console_win32.c src/gui_win32.c \
-               src/pty_win32.c src/router_win32.c src/term.c
+GUI_SRC     := src/config_win32.c src/console_win32.c src/cursor_win32.c \
+               src/gui_win32.c src/pty_win32.c src/router_win32.c src/term.c
 
 .PHONY: all run gui size check clean
 

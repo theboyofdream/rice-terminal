@@ -15,8 +15,9 @@ and runs its own line editor on top of it.
 
 ## Router prompt
 
-- One prompt (`cwd> `, cyan) routes each line to the shell that understands
-  it: cmd syntax to `cmd.exe`, PowerShell cmdlets to `pwsh`.
+- One prompt (default `cwd> `, cyan; the format is configurable) routes each
+  line to the shell that understands it: cmd syntax to `cmd.exe`, PowerShell
+  cmdlets to `pwsh`.
 - Explicit prefixes override the guess: `cmd:`, `pwsh:`, `ps:`, and `tty:`
   (force a real terminal for the command).
 - Classification is heuristic: `Verb-Noun` cmdlets, `$`, `::`, backticks,
@@ -84,6 +85,14 @@ and runs its own line editor on top of it.
 - Next-command suggestion: on an empty line the ghost text offers what
   usually followed the last command, learned from command pairs in
   `config\transitions`. Toggle with `[prompt] transitions`.
+- Prompt format with segments: `%cwd%`, `%exit%` (last exit code), `%dur%`
+  (last duration), `%time%` (clock), `%git%` (branch); default `%cwd%> `.
+- History toggles: ring size, dedupe, and whether failed commands may be
+  suggested (`[history]`).
+- Multi-line paste can ask before running (`confirm_multiline`): the next
+  pasted line is prefilled for editing instead of executed.
+- Hidden and system files stay out of the lists unless `[completion] hidden
+  = on`.
 - Ctrl+C prints `^C` after the prompt and text, clears the line and starts a
   fresh one; each press in a burst gets its own prompt.
 - Clipboard: `Ctrl+V` pastes (multi-line text runs its lines in order), and
@@ -155,6 +164,17 @@ and runs its own line editor on top of it.
 - Clipboard: drag to select, Ctrl+Shift+C copies, right-click copies a
   selection or pastes without one, Esc clears.
 - Text zoom (`Ctrl+=`, `Ctrl+-`, `Ctrl+0`, Ctrl+wheel), DPI aware.
+- Cursor shape and blink from `config.ini` (`[cursor] shape`, `blink_ms`;
+  `0` = steady): drawn as block, underline or bar. In `rice.exe` the shape
+  is requested from the host terminal with DECSCUSR - blink rate, colour and
+  custom shapes there belong to the terminal.
+- Mouse cursor themes for rice's own window (`[cursor] enabled`, `theme`,
+  `scale` and `[cursor.overrides]`): native `.cur`/`.ani` files from
+  `%LOCALAPPDATA%\rice\themes\<theme>\` (arrow, ibeam, hand, resize), with
+  per-role overrides and system fallback for missing assets. Themes apply at
+  startup and are reloaded when the window is re-activated; cursor hot spots
+  and animation stay native, and nothing system-wide is changed, so exiting
+  needs no restore. `rice.exe` never touches the terminal's cursor.
 - Scrollback: 2,000 lines (bounded at 262,144 cells); wheel and
   Shift+PageUp/PageDown/Home/End scroll; selection and copy work on the
   scrolled-back view.
@@ -200,6 +220,22 @@ syntax      = on    ; usage hint under the line
 fuzzy       = on    ; fuzzy command matching
 transitions = on    ; next-command ghost from command history
 menu_rows   = 8     ; rows the suggestion list shows
+format      = %cwd%> ; segments: %cwd% %exit% %dur% %time% %git%
+line_max    = 4096  ; editor buffer size (256..65536)
+confirm_multiline = off ; pasted lines are prefilled, not run
+kill_presses = 2    ; Ctrl+C presses that stop a child
+
+[history]
+max    = 32         ; ring and file entries
+dedupe = on         ; skip a repeated line
+failed = off        ; failed commands may be suggested too
+
+[syntax]
+timeout_ms = 400    ; help probe deadline
+skip       = foo,bar ; commands never probed
+
+[completion]
+hidden = off        ; hidden and system files in the lists
 
 [theme]             ; SGR parameters, e.g. 36 = cyan
 prompt     = 36
@@ -217,6 +253,20 @@ pwsh_extra = deploy
 
 [window]
 zoom = 100          ; rice-gui text zoom percentage
+
+[cursor]
+shape    = block    ; caret: block, underline or bar
+blink_ms = 530      ; caret: 0 = steady; rice-gui blinks at this rate, the
+                    ; host terminal chooses its own for rice.exe
+enabled  = on       ; mouse cursor theme for rice-gui's window
+theme    = default  ; %LOCALAPPDATA%\rice\themes\<theme>\
+scale    = 1.0      ; where the platform allows it
+
+[cursor.overrides]  ; individual cursors; .cur or .ani, relative paths
+default = my.cur    ; are under %LOCALAPPDATA%\rice\
+text    = ibeam.ani
+link    = hand.cur
+resize  = resize.cur
 
 [session]           ; see Sessions
 journal = on
@@ -247,3 +297,6 @@ journal = on
 - Full-text documentation index (help searches the cached usage lines and
   options today).
 - History search (`Ctrl+R`).
+- A key bindings table (`[keys] action = key`).
+- Tab width (no prompt surface uses it yet).
+- Relocating the data directories beyond `RICE_SESSION_DIR`.

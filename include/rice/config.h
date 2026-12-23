@@ -8,6 +8,22 @@
  *   fuzzy      = on       fuzzy command matching
  *   transitions= on       next-command ghost from command history
  *   menu_rows  = 8        rows the suggestion list shows
+ *   format     = %cwd%>   prompt segments: %cwd% %exit% %dur% %time% %git%
+ *   line_max   = 4096     editor buffer size (256..65536)
+ *   confirm_multiline = off  pasted lines are prefilled, not run
+ *   kill_presses = 2      Ctrl+C presses that stop a child
+ *
+ *   [history]
+ *   max    = 32           entries kept in the ring and the file
+ *   dedupe = on           skip a repeated line
+ *   failed = off          failed commands may be suggested too
+ *
+ *   [syntax]
+ *   timeout_ms = 400      help probe deadline
+ *   skip       = foo,bar  commands never probed
+ *
+ *   [completion]
+ *   hidden = off          hidden and system files in the lists
  *
  *   [theme]               SGR parameters, e.g. 36 for cyan
  *   prompt     = 36
@@ -26,6 +42,21 @@
  *   [window]
  *   zoom = 100            rice-gui text zoom percentage
  *
+ *   [cursor]
+ *   shape    = block      caret: block, underline or bar
+ *   blink_ms = 530        caret: 0 = steady; rice-gui blinks at this rate,
+ *                         the host terminal chooses its own for rice.exe
+ *   enabled  = on         mouse cursor theme for rice-gui's window
+ *   theme    = default    %LOCALAPPDATA%\rice\themes\<theme>\
+ *   scale    = 1.0        cursor scale where the platform allows it
+ *
+ *   [cursor.overrides]    individual files, .cur or .ani; relative paths
+ *                         are under %LOCALAPPDATA%\rice\
+ *   default  = my.cur
+ *   text     = ibeam.cur
+ *   link     = hand.cur
+ *   resize   = resize.cur
+ *
  * Anything missing keeps its default; a malformed file is ignored line by
  * line, never fatal.
  */
@@ -41,6 +72,22 @@ typedef struct {
     bool fuzzy;
     bool transitions;
     int menu_rows;
+    char prompt_format[128]; /* %cwd% %exit% %dur% %time% %git% */
+    int line_max;            /* editor buffer size */
+    bool confirm_multiline;  /* pasted lines are prefilled, not run */
+    int kill_presses;        /* Ctrl+C presses that stop a child */
+
+    /* [history] */
+    int history_max;
+    bool history_dedupe;
+    bool suggest_failed;
+
+    /* [syntax] */
+    int probe_timeout_ms;
+    char syntax_skip[256];
+
+    /* [completion] */
+    bool show_hidden;
 
     /* [theme] SGR parameter text, empty means the default */
     char color_prompt[16];
@@ -59,6 +106,17 @@ typedef struct {
     /* [window] */
     int zoom;
 
+    /* [cursor] */
+    char cursor_shape[12]; /* block, underline or bar */
+    int blink_ms;          /* 0 = steady */
+    bool cursor_enabled;   /* mouse cursor theme */
+    char cursor_theme[64];
+    double cursor_scale;
+    char cursor_default[512];
+    char cursor_text[512];
+    char cursor_link[512];
+    char cursor_resize[512];
+
     /* [session] */
     bool session_journal;
     unsigned long long session_retention_ms;
@@ -68,6 +126,10 @@ typedef struct {
 
 /* Fills `config` with the built-in defaults. */
 void rice_config_defaults(rice_config *config);
+
+/* rice's config directory (%LOCALAPPDATA%\rice\config); false when the
+ * environment has no home. */
+bool rice_config_dir(wchar_t *out, size_t cap);
 
 /* Defaults, then config.ini overrides. Never fails: a missing or broken
  * file just leaves the defaults. */

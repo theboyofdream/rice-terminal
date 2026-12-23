@@ -4,7 +4,7 @@
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1
 #   make check
-param([int]$Budget = 1048576)
+param([int]$Budget = 204800)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot

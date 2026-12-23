@@ -285,7 +285,7 @@ journal = on
 
 ## Build and tests
 
-- C11, Clang, `-Os -flto`, lld; `rice.exe` must stay under 1 MiB
+- C11, Clang, `-Os -flto`, lld; `rice.exe` must stay under 200 KiB
   (`make size`).
 - `make all|run|gui|size|check|clean` (`gui` builds the archived window on
   demand).

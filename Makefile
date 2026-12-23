@@ -2,10 +2,10 @@
 #
 # Clang, size first. Builds the CLI router; the window front end is
 # archived for now and builds on demand with `make gui`. `make size`
-# fails when rice.exe exceeds 1 MiB.
+# fails when rice.exe exceeds 200 KiB.
 
 CC          := clang
-SIZE_LIMIT  ?= 1048576
+SIZE_LIMIT  ?= 204800
 
 WARN        := -Wall -Wextra -Wpedantic -Wshadow -Wstrict-prototypes
 CFLAGS      ?= -std=c11 -Oz -flto -ffunction-sections -fdata-sections \

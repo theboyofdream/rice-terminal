@@ -33,7 +33,7 @@ D:\rice-terminal>
 
 ## Goals
 
-- **Size** — the CLI binary under 1 MiB, checked by `make size`
+- **Size** — the CLI binary under 200 KiB, checked by `make size`
   (~114 KiB today).
 - **Speed** — direct pipes, no per-command terminal teardown, no copies.
 - **Memory** — fixed buffers; nothing allocated per key or per line.
@@ -54,7 +54,7 @@ D:\rice-terminal>
 make            # build/rice.exe
 make gui        # the archived window front end, on demand
 make run        # build and start the router in this terminal
-make size       # rice.exe against the 1 MiB budget
+make size       # rice.exe against the 200 KiB budget
 make check      # syntax check, scratch build, size gate and editor tests
 make clean
 ```
@@ -304,7 +304,7 @@ src/
     gui_win32.c   window, GDI renderer, line editor, ConPTY bridge
     term.c        UTF-8 VT parser, cursor, colours, alt screen
     cursor_win32.c mouse cursor themes
-Makefile          clang + lld, CLI by default, 1 MiB size gate
+Makefile          clang + lld, CLI by default, 200 KiB size gate
 ```
 
 The GUI talks to the router through `rice_router_io` (`write`, `read`,

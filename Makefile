@@ -1,13 +1,14 @@
 # rice-terminal
 #
-# Clang, size first. Builds the console router and the GUI; `make size`
-# fails when the two binaries together exceed 1 MiB.
+# Clang, size first. Builds the CLI router; the window front end is
+# archived for now and builds on demand with `make gui`. `make size`
+# fails when rice.exe exceeds 1 MiB.
 
 CC          := clang
 SIZE_LIMIT  ?= 1048576
 
 WARN        := -Wall -Wextra -Wpedantic -Wshadow -Wstrict-prototypes
-CFLAGS      ?= -std=c11 -Os -flto -ffunction-sections -fdata-sections \
+CFLAGS      ?= -std=c11 -Oz -flto -ffunction-sections -fdata-sections \
                -fno-asynchronous-unwind-tables -fomit-frame-pointer $(WARN)
 CPPFLAGS    ?= -Iinclude
 LDFLAGS     ?= -fuse-ld=lld -Wl,--gc-sections -s
@@ -30,14 +31,15 @@ endif
 
 HEADERS     := $(wildcard include/rice/*.h)
 CONSOLE_SRC := src/config_win32.c src/console_win32.c src/install_win32.c \
-               src/main.c src/pty_win32.c src/router_win32.c \
+               src/main.c src/path_win32.c src/pty_win32.c src/router_win32.c \
                src/session_cli_win32.c src/session_win32.c
 GUI_SRC     := src/config_win32.c src/console_win32.c src/cursor_win32.c \
-               src/gui_win32.c src/pty_win32.c src/router_win32.c src/term.c
+               src/gui_win32.c src/path_win32.c src/pty_win32.c \
+               src/router_win32.c src/term.c
 
 .PHONY: all run gui size check clean
 
-all: $(BIN) $(GUI)
+all: $(BIN)
 
 $(BIN): $(CONSOLE_SRC) $(HEADERS)
 ifeq ($(OS),Windows_NT)
@@ -57,14 +59,12 @@ run: $(BIN)
 gui: $(GUI)
 	@$(GUI)
 
-size: $(BIN) $(GUI)
+size: $(BIN)
 ifeq ($(OS),Windows_NT)
 	@powershell -NoProfile -Command \
-	  "$$a=(Get-Item '$(BIN)').Length; $$b=(Get-Item '$(GUI)').Length; $$t=$$a+$$b; \
-	   'rice.exe     {0,10:N0} bytes ({1,6:N1} KiB)' -f $$a,($$a/1KB); \
-	   'rice-gui.exe {0,10:N0} bytes ({1,6:N1} KiB)' -f $$b,($$b/1KB); \
-	   'total        {0,10:N0} bytes ({1,6:N1} KiB) / {2:N0} KiB budget' -f $$t,($$t/1KB),($(SIZE_LIMIT)/1KB); \
-	   if ($$t -gt $(SIZE_LIMIT)) { Write-Error 'binaries exceed size budget'; exit 1 }"
+	  "$$a=(Get-Item '$(BIN)').Length; \
+	   'rice.exe {0,10:N0} bytes ({1,6:N1} KiB) / {2:N0} KiB budget' -f $$a,($$a/1KB),($(SIZE_LIMIT)/1KB); \
+	   if ($$a -gt $(SIZE_LIMIT)) { Write-Error 'binary exceeds size budget'; exit 1 }"
 else
 	@sz=$$(stat -c%s $(BIN)); echo "$$sz bytes / $(SIZE_LIMIT) budget"; \
 	 test $$sz -le $(SIZE_LIMIT) || { echo "binary exceeds size budget"; exit 1; }

@@ -1546,6 +1546,22 @@ int main(void)
         router_config.pwsh_extra[0] = 0;
     }
 
+    /* theme colour "default" keeps the terminal's own colour */
+    {
+        char before[16];
+
+        strcpy(before, router_config.color_prompt);
+        strcpy(router_config.color_prompt, "default");
+        read_one("x", 0, line, sizeof(line));
+        strcpy(router_config.color_prompt, before);
+        if (strstr(captured, "\x1b[36m")) {
+            printf("FAIL %-44s\n", "default theme colour");
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "default theme colour");
+        }
+    }
+
     /* cursor style: shape and blink map to DECSCUSR parameters */
     {
         int block_blink, block_steady, under_steady, under_blink, bar_blink;

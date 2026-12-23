@@ -6,6 +6,7 @@
 #include "rice/router.h"
 
 #include "rice/config.h"
+#include "rice/path.h"
 #include "rice/pty.h"
 
 #include <windows.h>
@@ -190,6 +191,16 @@ static void sink_printf(sink *out, const char *fmt, ...)
         sink_raw(out, heap, (size_t)len);
         free(heap);
     }
+}
+
+/* Sets a themed colour. An empty value or "default"/"normal" keeps the
+ * terminal's own foreground, so rice can blend into any colour scheme. */
+static void sink_color(sink *out, const char *color)
+{
+    if (color[0] == 0 || _stricmp(color, "default") == 0 ||
+        _stricmp(color, "normal") == 0)
+        return;
+    sink_printf(out, "\x1b[%sm", color);
 }
 
 /* Output from piped children in the window: cmd builtins speak the OEM
@@ -1363,65 +1374,86 @@ static bool pipe_write(HANDLE pipe, HANDLE event, const char *data, size_t len)
 /* The bootstrap loop. Everything is one line so it can travel as a quoted
  * -Command argument. It uses single quotes only, so C has nothing to escape;
  * the pipe name is spliced in by session_start(). PS 5.1-safe except for the
- * guarded $PSStyle assignment. */
-static const wchar_t session_prologue[] =
-    L"try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }"
-    L"; try { $OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }"
-    L"; if ($PSVersionTable.PSVersion.Major -ge 6) { try { $PSStyle.OutputRendering = 'Ansi' } catch { } }"
-    L"; $pipe = [System.IO.Pipes.NamedPipeClientStream]::new('.', '";
-static const wchar_t session_epilogue[] =
-    L"', [System.IO.Pipes.PipeDirection]::In)"
-    L"; try { $pipe.Connect(10000) } catch { exit 3 }"
-    L"; $enc = [System.Text.UTF8Encoding]::new($false)"
-    L"; $reader = [System.IO.StreamReader]::new($pipe, $enc)"
-    L"; function B64([string]$s) { return [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($s)) }"
-    L"; function D64([string]$s) { return [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s)) }"
-    L"; $snap = @{}"
-    L"; foreach ($e in [Environment]::GetEnvironmentVariables().GetEnumerator()) { $snap[[string]$e.Key] = [string]$e.Value }"
-    L"; $lastCwd = [string][Environment]::CurrentDirectory"
-    L"; while ($true) {"
-    L"$line = $reader.ReadLine()"
-    L"; if ($null -eq $line) { break }"
-    L"; if ($line.Length -lt 3) { continue }"
-    L"; if ($line.StartsWith('E ')) {"
-    L"$f = $line.Substring(2).Split(' ')"
-    L"; if ($f.Length -ge 2) {"
-    L"$n = D64 $f[0]"
-    L"; if ($f[1] -eq '-') { [Environment]::SetEnvironmentVariable($n, $null, 'Process'); $snap.Remove($n) }"
-    L" else { $v = D64 $f[1]; [Environment]::SetEnvironmentVariable($n, $v, 'Process'); $snap[$n] = $v }"
-    L" }"
-    L"; continue }"
-    L"; if ($line.StartsWith('C ')) {"
-    L"$c = D64 $line.Substring(2)"
-    L"; try { [Environment]::CurrentDirectory = $c; Set-Location -LiteralPath $c } catch { }"
-    L"; continue }"
-    L"; if (-not $line.StartsWith('R ')) { continue }"
-    L"; $cmd = D64 $line.Substring(2)"
-    L"; $global:LASTEXITCODE = 0"
-    L"; $errBefore = $Error.Count"
-    L"; $failed = $false"
-    L"; try { $sb = [scriptblock]::Create($cmd); & $sb | Out-Host }"
-    L" catch { if ($_.Exception -isnot [System.Management.Automation.PipelineStoppedException]) { $_ | Out-Host }; $failed = $true }"
-    L"; if ($global:LASTEXITCODE -ne 0) { $code = [int]$global:LASTEXITCODE }"
-    L" elseif ($failed -or $Error.Count -gt $errBefore) { $code = 1 }"
-    L" else { $code = 0 }"
-    L"; $Error.Clear()"
-    L"; $loc = $null; try { $loc = Get-Location } catch { }"
-    L"; if ($loc -and $loc.Provider -and $loc.Provider.Name -eq 'FileSystem') { $lastCwd = [string]$loc.ProviderPath }"
-    L" else { $lastCwd = [string][Environment]::CurrentDirectory }"
-    L"; $now = @{}"
-    L"; foreach ($e in [Environment]::GetEnvironmentVariables().GetEnumerator()) { $now[[string]$e.Key] = [string]$e.Value }"
-    L"; $parts = [System.Collections.Generic.List[string]]::new()"
-    L"; $parts.Add('RICE'); $parts.Add([string]$code); $parts.Add((B64 $lastCwd))"
-    L"; foreach ($k in $now.Keys) {"
-    L"if (-not $snap.ContainsKey($k)) { $parts.Add('+' + (B64 $k) + ',' + (B64 $now[$k])) }"
-    L" elseif ($snap[$k] -cne $now[$k]) { $parts.Add('+' + (B64 $k) + ',' + (B64 $now[$k])) }"
-    L" }"
-    L"; foreach ($k in $snap.Keys) { if (-not $now.ContainsKey($k)) { $parts.Add('-' + (B64 $k)) } }"
-    L"; $snap = $now"
-    L"; [Console]::Out.WriteLine(([char]0x1e) + ($parts -join ' ') + ([char]0x1e))"
-    L"; [Console]::Out.Flush()"
-    L" }";
+ * guarded $PSStyle assignment. Kept as UTF-8 (it is plain ASCII) so the
+ * image only stores one byte per character; session_script widens it. */
+static const char session_prologue[] =
+    "try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }"
+    "; try { $OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }"
+    "; if ($PSVersionTable.PSVersion.Major -ge 6) { try { $PSStyle.OutputRendering = 'Ansi' } catch { } }"
+    "; $pipe = [System.IO.Pipes.NamedPipeClientStream]::new('.', '";
+static const char session_epilogue[] =
+    "', [System.IO.Pipes.PipeDirection]::In)"
+    "; try { $pipe.Connect(10000) } catch { exit 3 }"
+    "; $enc = [System.Text.UTF8Encoding]::new($false)"
+    "; $reader = [System.IO.StreamReader]::new($pipe, $enc)"
+    "; function B64([string]$s) { return [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($s)) }"
+    "; function D64([string]$s) { return [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s)) }"
+    "; $snap = @{}"
+    "; foreach ($e in [Environment]::GetEnvironmentVariables().GetEnumerator()) { $snap[[string]$e.Key] = [string]$e.Value }"
+    "; $lastCwd = [string][Environment]::CurrentDirectory"
+    "; while ($true) {"
+    "$line = $reader.ReadLine()"
+    "; if ($null -eq $line) { break }"
+    "; if ($line.Length -lt 3) { continue }"
+    "; if ($line.StartsWith('E ')) {"
+    "$f = $line.Substring(2).Split(' ')"
+    "; if ($f.Length -ge 2) {"
+    "$n = D64 $f[0]"
+    "; if ($f[1] -eq '-') { [Environment]::SetEnvironmentVariable($n, $null, 'Process'); $snap.Remove($n) }"
+    " else { $v = D64 $f[1]; [Environment]::SetEnvironmentVariable($n, $v, 'Process'); $snap[$n] = $v }"
+    " }"
+    "; continue }"
+    "; if ($line.StartsWith('C ')) {"
+    "$c = D64 $line.Substring(2)"
+    "; try { [Environment]::CurrentDirectory = $c; Set-Location -LiteralPath $c } catch { }"
+    "; continue }"
+    "; if (-not $line.StartsWith('R ')) { continue }"
+    "; $cmd = D64 $line.Substring(2)"
+    "; $global:LASTEXITCODE = 0"
+    "; $errBefore = $Error.Count"
+    "; $failed = $false"
+    "; try { $sb = [scriptblock]::Create($cmd); & $sb | Out-Host }"
+    " catch { if ($_.Exception -isnot [System.Management.Automation.PipelineStoppedException]) { $_ | Out-Host }; $failed = $true }"
+    "; if ($global:LASTEXITCODE -ne 0) { $code = [int]$global:LASTEXITCODE }"
+    " elseif ($failed -or $Error.Count -gt $errBefore) { $code = 1 }"
+    " else { $code = 0 }"
+    "; $Error.Clear()"
+    "; $loc = $null; try { $loc = Get-Location } catch { }"
+    "; if ($loc -and $loc.Provider -and $loc.Provider.Name -eq 'FileSystem') { $lastCwd = [string]$loc.ProviderPath }"
+    " else { $lastCwd = [string][Environment]::CurrentDirectory }"
+    "; $now = @{}"
+    "; foreach ($e in [Environment]::GetEnvironmentVariables().GetEnumerator()) { $now[[string]$e.Key] = [string]$e.Value }"
+    "; $parts = [System.Collections.Generic.List[string]]::new()"
+    "; $parts.Add('RICE'); $parts.Add([string]$code); $parts.Add((B64 $lastCwd))"
+    "; foreach ($k in $now.Keys) {"
+    "if (-not $snap.ContainsKey($k)) { $parts.Add('+' + (B64 $k) + ',' + (B64 $now[$k])) }"
+    " elseif ($snap[$k] -cne $now[$k]) { $parts.Add('+' + (B64 $k) + ',' + (B64 $now[$k])) }"
+    " }"
+    "; foreach ($k in $snap.Keys) { if (-not $now.ContainsKey($k)) { $parts.Add('-' + (B64 $k)) } }"
+    "; $snap = $now"
+    "; [Console]::Out.WriteLine(([char]0x1e) + ($parts -join ' ') + ([char]0x1e))"
+    "; [Console]::Out.Flush()"
+    " }";
+
+/* The bootstrap script as UTF-16, the pipe name spliced in. */
+static wchar_t *session_script(const wchar_t *pipe_name)
+{
+    wchar_t *prologue = wide_from_utf8(session_prologue);
+    wchar_t *epilogue = wide_from_utf8(session_epilogue);
+    wchar_t *script = NULL;
+    size_t len;
+
+    if (!prologue || !epilogue)
+        goto out;
+    len = wcslen(prologue) + wcslen(pipe_name) + wcslen(epilogue) + 1;
+    script = malloc(len * sizeof(*script));
+    if (script)
+        swprintf(script, len, L"%ls%ls%ls", prologue, pipe_name, epilogue);
+out:
+    free(prologue);
+    free(epilogue);
+    return script;
+}
 
 static bool session_start(void)
 {
@@ -1444,7 +1476,6 @@ static bool session_start(void)
 
     {
         wchar_t path[128];
-        size_t script_len;
         const wchar_t *shell = pwsh_shell();
 
         if (!shell)
@@ -1463,13 +1494,9 @@ static bool session_start(void)
         if (!event)
             goto done;
 
-        script_len = RICE_ARRAY_LEN(session_prologue) +
-                     wcslen(pipe_name) + RICE_ARRAY_LEN(session_epilogue);
-        script = malloc(script_len * sizeof(*script));
+        script = session_script(pipe_name);
         if (!script)
             goto done;
-        swprintf(script, script_len, L"%ls%ls%ls", session_prologue, pipe_name,
-                 session_epilogue);
 
         {
             const wchar_t *options = L" -NoLogo -NoProfile -NonInteractive -Command ";
@@ -2464,8 +2491,8 @@ static bool history_file_path(wchar_t *out, size_t cap)
 
     if (!rice_config_dir(dir, RICE_ARRAY_LEN(dir)))
         return false;
-    _snwprintf(out, cap, L"%s\\history", dir);
-    out[cap - 1] = 0;
+    rice_path_join(out, cap, dir, L"history");
+
     return true;
 }
 
@@ -2801,8 +2828,8 @@ static bool syntax_file_path(wchar_t *out, size_t cap)
 
     if (!rice_config_dir(dir, RICE_ARRAY_LEN(dir)))
         return false;
-    _snwprintf(out, cap, L"%s\\syntax", dir);
-    out[cap - 1] = 0;
+    rice_path_join(out, cap, dir, L"syntax");
+
     return true;
 }
 
@@ -3645,19 +3672,7 @@ static void menu_add_paths(dir_menu *menu, const wchar_t *text)
     if (!is_directory(menu->base))
         return;
 
-    {
-        size_t base_len = wcslen(menu->base);
-
-        if (menu->base[base_len - 1] == L'\\')
-            _snwprintf(pattern, RICE_ARRAY_LEN(pattern), L"%s*", menu->base);
-        else if (menu->base[base_len - 1] == L':')
-            _snwprintf(pattern, RICE_ARRAY_LEN(pattern), L"%s\\*",
-                       menu->base);
-        else
-            _snwprintf(pattern, RICE_ARRAY_LEN(pattern), L"%s\\*",
-                       menu->base);
-        pattern[RICE_ARRAY_LEN(pattern) - 1] = 0;
-    }
+    rice_path_join(pattern, RICE_ARRAY_LEN(pattern), menu->base, L"*");
 
     find = FindFirstFileW(pattern, &data);
     if (find == INVALID_HANDLE_VALUE)
@@ -3786,10 +3801,11 @@ static int editor_menu_row(line_editor *ed, int index)
     if (index == ed->menu.selected && ed->menu.moved)
         sink_printf(ed->out, "\x1b[7m  %s%s \x1b[0m\x1b[K", utf8,
                     ed->menu.is_dir[index] ? L"\\" : L"");
-    else
-        sink_printf(ed->out, "\x1b[%sm  %s%s \x1b[0m\x1b[K",
-                    router_cfg()->color_menu, utf8,
-                    ed->menu.is_dir[index] ? L"\\" : L"");
+    else {
+        sink_color(ed->out, router_cfg()->color_menu);
+        sink_printf(ed->out, "  %s%s \x1b[0m\x1b[K",
+                    utf8, ed->menu.is_dir[index] ? L"\\" : L"");
+    }
     return width;
 }
 
@@ -3929,15 +3945,15 @@ static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
             sink_printf(ed->out, "\x1b[%dA", old_row);
         sink_write(ed->out, "\r");
     }
-    sink_printf(ed->out, "\x1b[%sm%s\x1b[0m", router_cfg()->color_prompt,
-                prompt);
+    sink_color(ed->out, router_cfg()->color_prompt);
+    sink_printf(ed->out, "%s\x1b[0m", prompt);
     sink_raw(ed->out, ed->buf, ed->len);
     /* Ghost text after the line. It is only shown when it fits on this row,
      * so the cursor math below (which ignores it) stays correct. */
     if (ed->suggestion_len) {
         /* Gray (SGR 90) by default, not dim: conhost renders SGR 2 as
          * normal text. */
-        sink_printf(ed->out, "\x1b[%sm", router_cfg()->color_suggestion);
+        sink_color(ed->out, router_cfg()->color_suggestion);
         sink_raw(ed->out, ed->suggestion, ed->suggestion_len);
         sink_write(ed->out, "\x1b[0m");
     }
@@ -3955,7 +3971,7 @@ static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
          * drawn. Only one row is used, and only when one is free. */
         if (!ed->menu.open && ed->syntax_len && below - extra >= 1) {
             sink_write(ed->out, "\r\n");
-            sink_printf(ed->out, "\x1b[%sm", router_cfg()->color_hint);
+            sink_color(ed->out, router_cfg()->color_hint);
             sink_raw(ed->out, ed->syntax, ed->syntax_len);
             sink_write(ed->out, "\x1b[0m");
             footer = 1;
@@ -4565,8 +4581,8 @@ static bool usage_file_path(wchar_t *out, size_t cap)
 
     if (!rice_config_dir(dir, RICE_ARRAY_LEN(dir)))
         return false;
-    _snwprintf(out, cap, L"%s\\usage", dir);
-    out[cap - 1] = 0;
+    rice_path_join(out, cap, dir, L"usage");
+
     return true;
 }
 
@@ -4677,8 +4693,8 @@ static bool transitions_file_path(wchar_t *out, size_t cap)
 
     if (!rice_config_dir(dir, RICE_ARRAY_LEN(dir)))
         return false;
-    _snwprintf(out, cap, L"%s\\transitions", dir);
-    out[cap - 1] = 0;
+    rice_path_join(out, cap, dir, L"transitions");
+
     return true;
 }
 
@@ -4846,13 +4862,7 @@ static void rank_matches(path_match *matches, size_t count,
 static void menu_target(const dir_menu *menu, int index, wchar_t *out,
                         size_t cap)
 {
-    size_t len = wcslen(menu->base);
-
-    if (len && menu->base[len - 1] == L'\\')
-        _snwprintf(out, cap, L"%s%s", menu->base, menu->names[index]);
-    else
-        _snwprintf(out, cap, L"%s\\%s", menu->base, menu->names[index]);
-    out[cap - 1] = 0;
+    rice_path_join(out, cap, menu->base, menu->names[index]);
 }
 
 /* A word the router already treats as a command: it must still run, not
@@ -5695,7 +5705,7 @@ static int read_line(sink *out, rice_console *console, const char *prompt,
      * the caller already printed. The cursor stays where it was. */
     editor_update_suggestion(&ed);
     if (ed.suggestion_len) {
-        sink_printf(out, "\x1b[%sm", router_cfg()->color_suggestion);
+        sink_color(out, router_cfg()->color_suggestion);
         sink_raw(out, ed.suggestion, ed.suggestion_len);
         sink_write(out, "\x1b[0m");
     }
@@ -5735,8 +5745,8 @@ static int read_line(sink *out, rice_console *console, const char *prompt,
                  * shells: keep processing the rest of the chunk. */
                 editor_cancel_display(&ed);
                 editor_restart(&ed);
-                sink_printf(out, "\x1b[%sm%s\x1b[0m", router_cfg()->color_prompt,
-                            prompt);
+                sink_color(out, router_cfg()->color_prompt);
+                sink_printf(out, "%s\x1b[0m", prompt);
                 continue;
             }
             if (action == EDIT_NAVIGATE) {
@@ -5814,8 +5824,8 @@ static void prompt_git(char *out, size_t cap)
         FILE *file;
         char line[256];
 
-        _snwprintf(path, RICE_ARRAY_LEN(path), L"%s\\.git\\HEAD", dir);
-        path[RICE_ARRAY_LEN(path) - 1] = 0;
+        rice_path_join(path, RICE_ARRAY_LEN(path), dir, L".git\\HEAD");
+
         file = _wfopen(path, L"rb");
         if (file) {
             if (fgets(line, sizeof(line), file)) {
@@ -5932,7 +5942,8 @@ static void print_prompt(sink *out, char *text, size_t cap)
 {
     if (!rice_router_prompt_text(text, cap))
         strcpy(text, "> ");
-    sink_printf(out, "\x1b[%sm%s\x1b[0m", router_cfg()->color_prompt, text);
+    sink_color(out, router_cfg()->color_prompt);
+    sink_printf(out, "%s\x1b[0m", text);
 }
 
 /* DECSCUSR parameter for the configured cursor: block 1/2, underline 3/4,

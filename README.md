@@ -7,12 +7,16 @@ a command and rice runs it in the shell that understands it — `dir` goes to
 `cmd.exe`, `Get-ChildItem` goes to PowerShell — and streams the output back.
 REPLs like `node`, `python` and `cmd` take over until you exit them.
 
+The CLI is the focus: the window front end (`rice-gui`) is archived for now
+and builds on demand with `make gui`. When it comes back it should sit on top
+of the CLI, like `git-gui` sits on `git`, not share its router internals.
+
 Two front ends share the same classifier and dispatcher:
 
 | binary         | what it is                                                        |
 |----------------|-------------------------------------------------------------------|
 | `rice.exe`     | runs inside the terminal you already use (Windows Terminal, conhost) |
-| `rice-gui.exe` | owns a window: GDI renderer, cell grid, VT parser, ConPTY children |
+| `rice-gui.exe` | archived: owns a window - GDI renderer, cell grid, VT parser, ConPTY children |
 
 ```
 D:\rice-terminal> dir | findstr Makefile
@@ -29,8 +33,8 @@ D:\rice-terminal>
 
 ## Goals
 
-- **Size** — both binaries together under 1 MiB, checked by `make size`
-  (~190 KiB today).
+- **Size** — the CLI binary under 1 MiB, checked by `make size`
+  (~114 KiB today).
 - **Speed** — direct pipes, no per-command terminal teardown, no copies.
 - **Memory** — fixed buffers; nothing allocated per key or per line.
 - **Customization** — themes, shell paths and rules (next).
@@ -47,10 +51,10 @@ D:\rice-terminal>
 ## Build
 
 ```sh
-make            # build/rice.exe and build/rice-gui.exe
+make            # build/rice.exe
+make gui        # the archived window front end, on demand
 make run        # build and start the router in this terminal
-make gui        # build and start the window
-make size       # report both binaries against the 1 MiB budget
+make size       # rice.exe against the 1 MiB budget
 make check      # syntax check, scratch build, size gate and editor tests
 make clean
 ```
@@ -114,7 +118,7 @@ process tree); it never starts a nested shell. The installed wrappers do
 this for you: `rice.cmd` and the PowerShell `rice` function change the
 calling shell's directory after rice exits, so you land where you left off.
 
-Window:
+Window (archived - `make gui` builds it):
 
 ```sh
 rice-gui                    # same router, own window
@@ -340,11 +344,9 @@ honest result. Use `Get-ChildItem -Force`, `Get-Process` and
 
 ## Size
 
-| build           | size     |
-|-----------------|----------|
-| `rice.exe`      | ~111 KiB |
-| `rice-gui.exe`  | ~75 KiB  |
-| both (`-Os -flto -s`) | ~186 KiB |
+| build           | size      |
+|-----------------|-----------|
+| `rice.exe` (`-Oz -flto -s`) | ~114 KiB |
 
 ## Roadmap
 

@@ -10,6 +10,7 @@
  * HKEY_CURRENT_USER, so no administrator rights are needed anywhere. */
 
 #include "rice/install.h"
+#include "rice/path.h"
 
 #include <windows.h>
 #include <shlobj.h>
@@ -51,17 +52,6 @@ static void wide_to_utf8(const wchar_t *text, char *out, size_t cap)
     WideCharToMultiByte(CP_UTF8, 0, text, -1, out, need, NULL, NULL);
 }
 
-static void join(wchar_t *out, size_t cap, const wchar_t *base,
-                 const wchar_t *name)
-{
-    size_t len = wcslen(base);
-
-    if (len && base[len - 1] == L'\\')
-        _snwprintf(out, cap, L"%s%s", base, name);
-    else
-        _snwprintf(out, cap, L"%s\\%s", base, name);
-    out[cap - 1] = 0;
-}
 
 static void parent_dir(wchar_t *path)
 {
@@ -308,7 +298,7 @@ static bool start_menu_dir(wchar_t *out, size_t cap)
 
     if (!profile_dir(L"APPDATA", roaming, RICE_ARRAY_LEN(roaming)))
         return false;
-    join(out, cap, roaming, L"Microsoft\\Windows\\Start Menu\\Programs");
+    rice_path_join(out, cap, roaming, L"Microsoft\\Windows\\Start Menu\\Programs");
     return true;
 }
 
@@ -500,8 +490,8 @@ static bool alias_binary(const wchar_t *bin, const wchar_t *name)
     wchar_t target[1024];
     wchar_t link[1024];
 
-    join(target, RICE_ARRAY_LEN(target), bin, L"rice.exe");
-    join(link, RICE_ARRAY_LEN(link), bin, name);
+    rice_path_join(target, RICE_ARRAY_LEN(target), bin, L"rice.exe");
+    rice_path_join(link, RICE_ARRAY_LEN(link), bin, name);
     DeleteFileW(link);
     if (CreateHardLinkW(link, target, NULL))
         return true;
@@ -515,7 +505,7 @@ static bool remove_tree(const wchar_t *path)
     HANDLE find;
     bool ok = true;
 
-    join(pattern, RICE_ARRAY_LEN(pattern), path, L"*");
+    rice_path_join(pattern, RICE_ARRAY_LEN(pattern), path, L"*");
     find = FindFirstFileW(pattern, &data);
     if (find == INVALID_HANDLE_VALUE)
         return RemoveDirectoryW(path) != 0 ||
@@ -526,7 +516,7 @@ static bool remove_tree(const wchar_t *path)
         if (wcscmp(data.cFileName, L".") == 0 ||
             wcscmp(data.cFileName, L"..") == 0)
             continue;
-        join(child, RICE_ARRAY_LEN(child), path, data.cFileName);
+        rice_path_join(child, RICE_ARRAY_LEN(child), path, data.cFileName);
         if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             if (!remove_tree(child))
                 ok = false;
@@ -599,11 +589,11 @@ int rice_install(const char *dir, bool no_path)
             return 1;
         }
     } else {
-        join(root, RICE_ARRAY_LEN(root), local, RICE_ROOT_NAME);
+        rice_path_join(root, RICE_ARRAY_LEN(root), local, RICE_ROOT_NAME);
     }
-    join(bin, RICE_ARRAY_LEN(bin), root, L"bin");
-    join(cache, RICE_ARRAY_LEN(cache), root, L"cache");
-    join(config, RICE_ARRAY_LEN(config), root, L"config");
+    rice_path_join(bin, RICE_ARRAY_LEN(bin), root, L"bin");
+    rice_path_join(cache, RICE_ARRAY_LEN(cache), root, L"cache");
+    rice_path_join(config, RICE_ARRAY_LEN(config), root, L"config");
 
     if (!ensure_dir(bin) || !ensure_dir(cache) || !ensure_dir(config)) {
         fprintf(stderr, "rice: cannot create the install directories\n");
@@ -617,16 +607,16 @@ int rice_install(const char *dir, bool no_path)
     wcscpy(exe_dir, self);
     parent_dir(exe_dir);
 
-    join(target, RICE_ARRAY_LEN(target), bin, L"rice.exe");
+    rice_path_join(target, RICE_ARRAY_LEN(target), bin, L"rice.exe");
     if (_wcsicmp(self, target) != 0 && !CopyFileW(self, target, FALSE)) {
         fprintf(stderr, "rice: cannot copy rice.exe (is it running from "
                         "the install directory?)\n");
         ok = false;
     }
-    join(gui, RICE_ARRAY_LEN(gui), exe_dir, L"rice-gui.exe");
+    rice_path_join(gui, RICE_ARRAY_LEN(gui), exe_dir, L"rice-gui.exe");
     gui_exists = GetFileAttributesW(gui) != INVALID_FILE_ATTRIBUTES;
     if (gui_exists) {
-        join(target, RICE_ARRAY_LEN(target), bin, L"rice-gui.exe");
+        rice_path_join(target, RICE_ARRAY_LEN(target), bin, L"rice-gui.exe");
         if (_wcsicmp(gui, target) != 0 && !CopyFileW(gui, target, FALSE))
             ok = false;
     }
@@ -653,14 +643,14 @@ int rice_install(const char *dir, bool no_path)
         unsigned long long bytes = 0;
         wchar_t pattern[1024];
 
-        join(icon, RICE_ARRAY_LEN(icon), bin, L"rice.exe");
+        rice_path_join(icon, RICE_ARRAY_LEN(icon), bin, L"rice.exe");
         _snwprintf(uninstall, RICE_ARRAY_LEN(uninstall), L"\"%s\" uninstall",
                    icon);
         uninstall[RICE_ARRAY_LEN(uninstall) - 1] = 0;
         _snwprintf(version, RICE_ARRAY_LEN(version), L"%d.%d.%d",
                    RICE_VERSION_MAJOR, RICE_VERSION_MINOR, RICE_VERSION_PATCH);
         version[RICE_ARRAY_LEN(version) - 1] = 0;
-        join(pattern, RICE_ARRAY_LEN(pattern), bin, L"*");
+        rice_path_join(pattern, RICE_ARRAY_LEN(pattern), bin, L"*");
         file = FindFirstFileW(pattern, &data);
         if (file != INVALID_HANDLE_VALUE) {
             do {
@@ -694,14 +684,14 @@ int rice_install(const char *dir, bool no_path)
 
         if (start_menu_dir(programs, RICE_ARRAY_LEN(programs)) &&
             ensure_dir(programs)) {
-            join(target, RICE_ARRAY_LEN(target), bin, L"rice.exe");
-            join(lnk, RICE_ARRAY_LEN(lnk), programs, L"rice terminal.lnk");
+            rice_path_join(target, RICE_ARRAY_LEN(target), bin, L"rice.exe");
+            rice_path_join(lnk, RICE_ARRAY_LEN(lnk), programs, L"rice terminal.lnk");
             if (!make_shortcut(lnk, target, NULL, L"rice terminal router",
                                bin))
                 ok = false;
             if (gui_exists) {
-                join(target, RICE_ARRAY_LEN(target), bin, L"rice-gui.exe");
-                join(lnk, RICE_ARRAY_LEN(lnk), programs,
+                rice_path_join(target, RICE_ARRAY_LEN(target), bin, L"rice-gui.exe");
+                rice_path_join(lnk, RICE_ARRAY_LEN(lnk), programs,
                      L"rice terminal (window).lnk");
                 if (!make_shortcut(lnk, target, NULL,
                                    L"rice terminal window", bin))
@@ -716,7 +706,7 @@ int rice_install(const char *dir, bool no_path)
      * last directory, plus the profile hook that loads the PowerShell one.
      * The shell directory goes first on PATH so cmd picks rice.cmd over
      * rice.exe. */
-    join(shell_dir, RICE_ARRAY_LEN(shell_dir), root, L"shell");
+    rice_path_join(shell_dir, RICE_ARRAY_LEN(shell_dir), root, L"shell");
     if (!ensure_dir(shell_dir)) {
         ok = false;
     } else {
@@ -726,11 +716,11 @@ int rice_install(const char *dir, bool no_path)
         size_t w;
 
         for (w = 0; w < RICE_ARRAY_LEN(wrappers); w++) {
-            join(lnk, RICE_ARRAY_LEN(lnk), shell_dir, wrappers[w]);
+            rice_path_join(lnk, RICE_ARRAY_LEN(lnk), shell_dir, wrappers[w]);
             if (!write_text(lnk, rice_cmd_text))
                 ok = false;
         }
-        join(lnk, RICE_ARRAY_LEN(lnk), shell_dir, L"rice.ps1");
+        rice_path_join(lnk, RICE_ARRAY_LEN(lnk), shell_dir, L"rice.ps1");
         if (!write_text(lnk, rice_ps1_text))
             ok = false;
         if (!no_path && !path_first(shell_dir)) {
@@ -793,8 +783,8 @@ int rice_uninstall(bool purge)
         fprintf(stderr, "rice: LOCALAPPDATA is not set\n");
         return 1;
     }
-    join(root, RICE_ARRAY_LEN(root), local, RICE_ROOT_NAME);
-    join(bin, RICE_ARRAY_LEN(bin), root, L"bin");
+    rice_path_join(root, RICE_ARRAY_LEN(root), local, RICE_ROOT_NAME);
+    rice_path_join(bin, RICE_ARRAY_LEN(bin), root, L"bin");
     installed = reg_read(HKEY_CURRENT_USER, RICE_UNINSTALL_KEY,
                          L"InstallLocation", value, RICE_ARRAY_LEN(value),
                          NULL);
@@ -803,8 +793,8 @@ int rice_uninstall(bool purge)
         wcscpy(root, bin);
         parent_dir(root);
     }
-    join(cache, RICE_ARRAY_LEN(cache), root, L"cache");
-    join(config, RICE_ARRAY_LEN(config), root, L"config");
+    rice_path_join(cache, RICE_ARRAY_LEN(cache), root, L"cache");
+    rice_path_join(config, RICE_ARRAY_LEN(config), root, L"config");
 
     if (!installed && GetFileAttributesW(bin) == INVALID_FILE_ATTRIBUTES) {
         printf("rice is not installed\n");
@@ -812,7 +802,7 @@ int rice_uninstall(bool purge)
     }
 
     path_drop(bin);
-    join(shell_dir, RICE_ARRAY_LEN(shell_dir), root, L"shell");
+    rice_path_join(shell_dir, RICE_ARRAY_LEN(shell_dir), root, L"shell");
     path_drop(shell_dir);
     notify_environment();
     RegDeleteTreeW(HKEY_CURRENT_USER, RICE_UNINSTALL_KEY);
@@ -828,9 +818,9 @@ int rice_uninstall(bool purge)
     remove_tree(shell_dir);
 
     if (start_menu_dir(programs, RICE_ARRAY_LEN(programs))) {
-        join(lnk, RICE_ARRAY_LEN(lnk), programs, L"rice terminal.lnk");
+        rice_path_join(lnk, RICE_ARRAY_LEN(lnk), programs, L"rice terminal.lnk");
         DeleteFileW(lnk);
-        join(lnk, RICE_ARRAY_LEN(lnk), programs,
+        rice_path_join(lnk, RICE_ARRAY_LEN(lnk), programs,
              L"rice terminal (window).lnk");
         DeleteFileW(lnk);
     }
@@ -844,7 +834,7 @@ int rice_uninstall(bool purge)
         wchar_t pattern[1024];
         HANDLE find;
 
-        join(pattern, RICE_ARRAY_LEN(pattern), bin, L"*");
+        rice_path_join(pattern, RICE_ARRAY_LEN(pattern), bin, L"*");
         find = FindFirstFileW(pattern, &data);
         if (find != INVALID_HANDLE_VALUE) {
             do {
@@ -855,7 +845,7 @@ int rice_uninstall(bool purge)
                     continue;
                 if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
                     continue;
-                join(child, RICE_ARRAY_LEN(child), bin, data.cFileName);
+                rice_path_join(child, RICE_ARRAY_LEN(child), bin, data.cFileName);
                 if (_wcsicmp(child, self) != 0)
                     DeleteFileW(child);
             } while (FindNextFileW(find, &data));

@@ -25,9 +25,9 @@
  *   [completion]
  *   hidden = off          hidden and system files in the lists
  *
- *   [theme]               SGR parameters, e.g. 36 for cyan
- *   prompt     = 36
- *   suggestion = 90
+ *   [theme]
+ *   prompt     = 36       SGR parameters, e.g. 36 = cyan; empty or
+ *   suggestion = 90       "default" keeps the terminal's own colour
  *   menu       = 90
  *   hint       = 90
  *

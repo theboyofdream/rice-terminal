@@ -27,6 +27,7 @@
 #define WIN32_LEAN_AND_MEAN
 
 #include "rice/config.h"
+#include "rice/path.h"
 #include "rice/session.h"
 
 #include <windows.h>
@@ -122,12 +123,6 @@ static bool wide_to_narrow(const wchar_t *src, char *dst, size_t cap)
     return true;
 }
 
-static void path_join(wchar_t *out, size_t cap, const wchar_t *dir,
-                      const wchar_t *name)
-{
-    _snwprintf(out, cap, L"%s\\%s", dir, name);
-    out[cap - 1] = 0;
-}
 
 static bool dir_exists(const wchar_t *path)
 {
@@ -177,7 +172,7 @@ static bool session_dir(const char *id, wchar_t *out, size_t cap)
         return false;
     if (!narrow_to_wide(id, wide_id, RICE_ARRAY_LEN(wide_id)))
         return false;
-    path_join(out, cap, root, wide_id);
+    rice_path_join(out, cap, root, wide_id);
     return true;
 }
 
@@ -187,7 +182,7 @@ static void remove_tree(const wchar_t *path)
     WIN32_FIND_DATAW data;
     HANDLE find;
 
-    path_join(pattern, RICE_ARRAY_LEN(pattern), path, L"*");
+    rice_path_join(pattern, RICE_ARRAY_LEN(pattern), path, L"*");
     find = FindFirstFileW(pattern, &data);
     if (find != INVALID_HANDLE_VALUE) {
         do {
@@ -196,7 +191,7 @@ static void remove_tree(const wchar_t *path)
             if (wcscmp(data.cFileName, L".") == 0 ||
                 wcscmp(data.cFileName, L"..") == 0)
                 continue;
-            path_join(child, RICE_ARRAY_LEN(child), path, data.cFileName);
+            rice_path_join(child, RICE_ARRAY_LEN(child), path, data.cFileName);
             if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
                 remove_tree(child);
             else
@@ -490,7 +485,7 @@ static bool meta_load(const wchar_t *dir, rice_session_info *info)
     char line[4096];
     bool any = false;
 
-    path_join(path, RICE_ARRAY_LEN(path), dir, L"meta");
+    rice_path_join(path, RICE_ARRAY_LEN(path), dir, L"meta");
     file = _wfopen(path, L"rb");
     if (!file)
         return false;
@@ -519,7 +514,7 @@ static bool meta_save(const wchar_t *dir, const rice_session_info *info)
     char reason[64];
     int ok;
 
-    path_join(path, RICE_ARRAY_LEN(path), dir, L"meta");
+    rice_path_join(path, RICE_ARRAY_LEN(path), dir, L"meta");
     _snwprintf(temp, RICE_ARRAY_LEN(temp), L"%s.%lu.tmp", path,
                (unsigned long)GetCurrentProcessId());
     file = _wfopen(temp, L"wb");
@@ -580,7 +575,7 @@ static HANDLE lock_acquire(const wchar_t *dir)
     HANDLE file;
     OVERLAPPED ov;
 
-    path_join(path, RICE_ARRAY_LEN(path), dir, L"lock");
+    rice_path_join(path, RICE_ARRAY_LEN(path), dir, L"lock");
     file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
                        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
                        FILE_ATTRIBUTE_NORMAL, NULL);
@@ -663,7 +658,7 @@ static void make_id(char out[32])
 
 static bool name_path(const wchar_t *dir, wchar_t *out, size_t cap)
 {
-    path_join(out, cap, dir, L"name");
+    rice_path_join(out, cap, dir, L"name");
     return true;
 }
 
@@ -790,7 +785,7 @@ int rice_session_create(rice_session **out, const rice_session_options *options)
     make_id(id);
     if (!narrow_to_wide(id, wide_id, RICE_ARRAY_LEN(wide_id)))
         return RICE_SESSION_ERR;
-    path_join(dir, RICE_ARRAY_LEN(dir), root, wide_id);
+    rice_path_join(dir, RICE_ARRAY_LEN(dir), root, wide_id);
     {
         int made = SHCreateDirectoryExW(NULL, dir, NULL);
 
@@ -837,7 +832,7 @@ int rice_session_create(rice_session **out, const rice_session_options *options)
     {
         wchar_t path[1200];
 
-        path_join(path, RICE_ARRAY_LEN(path), dir, L"journal");
+        rice_path_join(path, RICE_ARRAY_LEN(path), dir, L"journal");
         session->journal = _wfopen(path, L"w+b");
     }
     if (!session->journal || !journal_write_header(session->journal)) {
@@ -925,7 +920,7 @@ int rice_session_open(rice_session **out, const char *id, bool write)
     {
         wchar_t path[1200];
 
-        path_join(path, RICE_ARRAY_LEN(path), dir, L"journal");
+        rice_path_join(path, RICE_ARRAY_LEN(path), dir, L"journal");
         session->journal = _wfopen(path, write ? L"r+b" : L"rb");
         if (!session->journal && write) {
             session->journal = _wfopen(path, L"w+b");
@@ -963,7 +958,7 @@ int rice_session_open(rice_session **out, const char *id, bool write)
         scan_result scan;
         run_track track;
 
-        path_join(path, RICE_ARRAY_LEN(path), dir, L"journal");
+        rice_path_join(path, RICE_ARRAY_LEN(path), dir, L"journal");
         size = file_size(path);
         start = session->info.journal_offset;
         if (start < JOURNAL_HEADER || start > size)
@@ -1165,7 +1160,7 @@ static int fill_info(const wchar_t *dir, const wchar_t *filename,
         info->run_active = false;
     }
     name_read(dir, info->name, sizeof(info->name));
-    path_join(journal, RICE_ARRAY_LEN(journal), dir, L"journal");
+    rice_path_join(journal, RICE_ARRAY_LEN(journal), dir, L"journal");
     info->journal_bytes = file_size(journal);
     return RICE_SESSION_OK;
 }
@@ -1179,7 +1174,7 @@ int rice_session_enumerate(rice_session_info_fn fn, void *user)
 
     if (!session_root(root, RICE_ARRAY_LEN(root)))
         return RICE_SESSION_OK;
-    path_join(pattern, RICE_ARRAY_LEN(pattern), root, L"*");
+    rice_path_join(pattern, RICE_ARRAY_LEN(pattern), root, L"*");
     find = FindFirstFileW(pattern, &data);
     if (find == INVALID_HANDLE_VALUE)
         return RICE_SESSION_OK;
@@ -1193,7 +1188,7 @@ int rice_session_enumerate(rice_session_info_fn fn, void *user)
             wcscmp(data.cFileName, L"..") == 0 ||
             wcscmp(data.cFileName, L".trash") == 0)
             continue;
-        path_join(dir, RICE_ARRAY_LEN(dir), root, data.cFileName);
+        rice_path_join(dir, RICE_ARRAY_LEN(dir), root, data.cFileName);
         if (fill_info(dir, data.cFileName, &info) != RICE_SESSION_OK)
             continue;
         if (fn && fn(user, &info) != 0)
@@ -1280,7 +1275,7 @@ int rice_session_delete(const char *hint)
         wchar_t root[1024];
 
         session_root(root, RICE_ARRAY_LEN(root));
-        path_join(trash_root, RICE_ARRAY_LEN(trash_root), root, L".trash");
+        rice_path_join(trash_root, RICE_ARRAY_LEN(trash_root), root, L".trash");
         SHCreateDirectoryExW(NULL, trash_root, NULL);
         _snwprintf(trash, RICE_ARRAY_LEN(trash), L"%s\\%s.%lu", trash_root, id,
                    (unsigned long)GetCurrentProcessId());
@@ -1490,7 +1485,7 @@ int rice_session_preview(const char *hint, bool raw, bool text, bool follow)
         pos = scan.good;
         if (!follow)
             break;
-        path_join(journal, RICE_ARRAY_LEN(journal), session->dir, L"journal");
+        rice_path_join(journal, RICE_ARRAY_LEN(journal), session->dir, L"journal");
         size = file_size(journal);
         if (size < pos)
             break;

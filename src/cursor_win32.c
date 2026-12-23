@@ -6,6 +6,7 @@
 #include "rice/cursor.h"
 
 #include "rice/config.h"
+#include "rice/path.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -26,8 +27,8 @@ static bool rice_root(wchar_t *out, size_t cap)
     if (!GetEnvironmentVariableW(L"LOCALAPPDATA", local,
                                  RICE_ARRAY_LEN(local)))
         return false;
-    _snwprintf(out, cap, L"%s\\rice", local);
-    out[cap - 1] = 0;
+    rice_path_join(out, cap, local, L"rice");
+
     return true;
 }
 
@@ -36,11 +37,12 @@ static void resolve_path(const wchar_t *root, const wchar_t *path, wchar_t *out,
                          size_t cap)
 {
     if ((iswalpha(path[0]) && path[1] == L':') || path[0] == L'\\' ||
-        (path[0] == L'\\' && path[1] == L'\\'))
-        _snwprintf(out, cap, L"%s", path);
-    else
-        _snwprintf(out, cap, L"%s\\%s", root, path);
-    out[cap - 1] = 0;
+        (path[0] == L'\\' && path[1] == L'\\')) {
+        wcsncpy(out, path, cap - 1);
+        out[cap - 1] = 0;
+    } else {
+        rice_path_join(out, cap, root, path);
+    }
 }
 
 /* Loads one .cur/.ani. Scaling uses LoadImage, which may not keep .ani

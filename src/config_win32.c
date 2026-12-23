@@ -4,6 +4,7 @@
 #define WIN32_LEAN_AND_MEAN
 
 #include "rice/config.h"
+#include "rice/path.h"
 
 #include <windows.h>
 
@@ -18,8 +19,8 @@ bool rice_config_dir(wchar_t *out, size_t cap)
     if (!GetEnvironmentVariableW(L"LOCALAPPDATA", local,
                                  RICE_ARRAY_LEN(local)))
         return false;
-    _snwprintf(out, cap, L"%s\\rice\\config", local);
-    out[cap - 1] = 0;
+    rice_path_join(out, cap, local, L"rice\\config");
+
     return true;
 }
 
@@ -29,8 +30,8 @@ static bool config_file_path(wchar_t *out, size_t cap)
 
     if (!rice_config_dir(dir, RICE_ARRAY_LEN(dir)))
         return false;
-    _snwprintf(out, cap, L"%s\\config.ini", dir);
-    out[cap - 1] = 0;
+    rice_path_join(out, cap, dir, L"config.ini");
+
     return true;
 }
 

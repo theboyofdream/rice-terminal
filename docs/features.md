@@ -8,10 +8,14 @@ Planned work is listed at the end; it is not implemented yet.
 | binary         | what it is                                                          |
 |----------------|---------------------------------------------------------------------|
 | `rice.exe`     | runs inside the terminal you already use (Windows Terminal, conhost) |
-| `rice-gui.exe` | owns a window: GDI renderer, cell grid, VT parser, ConPTY children    |
+| `rice-gui.exe` | archived for now: own window, GDI renderer, cell grid, VT parser, ConPTY children |
 
-Both share the same router. The router prompt owns the terminal in raw mode
-and runs its own line editor on top of it.
+The CLI is the product. The window front end is archived (`make gui` builds
+it on demand) and, when it returns, should sit on top of the CLI like
+`git-gui` on `git` instead of sharing the router's internals.
+
+Both share the same router today. The router prompt owns the terminal in raw
+mode and runs its own line editor on top of it.
 
 ## Router prompt
 
@@ -154,7 +158,10 @@ and runs its own line editor on top of it.
 - `rice --banner` - version banner at the prompt.
 - `rice -h`, `rice -v`.
 
-## Window front end
+## Window front end (archived)
+
+`rice-gui` is archived while the CLI work continues; `make gui` still builds
+it. What it does:
 
 - Own window with a VT terminal grid: ANSI colour, 256-colour and true
   colour, bold/dim/italic/underline/reverse, alt screen, cursor addressing.
@@ -237,8 +244,8 @@ skip       = foo,bar ; commands never probed
 [completion]
 hidden = off        ; hidden and system files in the lists
 
-[theme]             ; SGR parameters, e.g. 36 = cyan
-prompt     = 36
+[theme]             ; SGR parameters, e.g. 36 = cyan; empty or "default"
+prompt     = 36     ; keeps the terminal's own colour
 suggestion = 90
 menu       = 90
 hint       = 90
@@ -274,9 +281,10 @@ journal = on
 
 ## Build and tests
 
-- C11, Clang, `-Os -flto`, lld; both binaries together must stay under
-  1 MiB (`make size`).
-- `make all|run|gui|size|check|clean`.
+- C11, Clang, `-Os -flto`, lld; `rice.exe` must stay under 1 MiB
+  (`make size`).
+- `make all|run|gui|size|check|clean` (`gui` builds the archived window on
+  demand).
 - `make check` builds to a scratch directory, enforces the size budget and
   runs the line editor and session harnesses.
 

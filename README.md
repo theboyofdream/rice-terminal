@@ -279,24 +279,31 @@ never hands over the terminal, so scripts and redirection keep working.
 ```
 include/rice/
   rice.h          version and helpers
+  config.h        config.ini keys and loader
+  path.h          shared path joins
   pty.h           pseudo terminal
   console.h       host terminal: modes, UTF-8 output, line input
   router.h        command router and host I/O contract
   session.h       file-backed session records and their CLI
   install.h       per-user install and uninstall
+  cursor.h        mouse cursor themes (platform seam)
   term.h          cell grid + VT parser (renderer-agnostic)
 src/
   main.c          CLI and mode selection
-  router_win32.c  classifier, dispatcher, prompt, cwd tracking, PTY relay,
-                  completion, syntax hints
+  router_win32.c  classifier, dispatcher, prompt, line editor, completion,
+                  syntax hints, history, Ctrl+C handling
+  config_win32.c  config.ini parser
+  path_win32.c    path joins
   pty_win32.c     ConPTY spawn, reader thread, resize
   console_win32.c raw/line modes, VT output, UTF-8 <-> UTF-16, ConPTY adoption
   session_win32.c session directories, journal, lock, replay, pruning
   session_cli_win32.c  `rice sessions` commands
   install_win32.c per-user install, PATH, shortcuts, uninstall entry
-  term.c          UTF-8 VT parser, cursor, colours, alt screen
-  gui_win32.c     window, GDI renderer, line editor, ConPTY bridge
-Makefile          clang + lld, two binaries, combined 1 MiB size gate
+  gui/            archived window front end (make gui)
+    gui_win32.c   window, GDI renderer, line editor, ConPTY bridge
+    term.c        UTF-8 VT parser, cursor, colours, alt screen
+    cursor_win32.c mouse cursor themes
+Makefile          clang + lld, CLI by default, 1 MiB size gate
 ```
 
 The GUI talks to the router through `rice_router_io` (`write`, `read`,

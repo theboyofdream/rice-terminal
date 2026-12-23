@@ -66,8 +66,11 @@ mode and runs its own line editor on top of it.
   `[prompt] fuzzy`.
 - Command dropdown: while the first word is typed, matching PATH commands
   are listed under the prompt (ranked by usage) together with matching
-  files and directories. Up/Down highlights, Enter runs the highlighted
-  command, Tab/Space complete it, Esc closes.
+  files and directories. Up/Down highlights; Right takes the most explicit
+  target (a highlighted entry, then the inline suggestion, then the first
+  entry); Left backs out one path segment when an entry is highlighted;
+  Enter runs the highlighted command, Tab/Space complete it, Esc closes.
+  `[prompt] menu_arrows` turns the Left/Right part off.
 - Argument completion past the command word: cached options (`--verb` from
   the command's help) and words that followed the same text in history
   (`git ch` offers `checkout`).

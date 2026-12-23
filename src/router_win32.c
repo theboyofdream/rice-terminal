@@ -5282,6 +5282,265 @@ static bool transitions_next(char *out, size_t cap)
     return true;
 }
 
+/* ---------------------------------------------------------------- */
+/* completion specs                                                 */
+/* ---------------------------------------------------------------- */
+
+/* Declarative argument completion, read from config\specs:
+ *
+ *   git = add branch checkout commit push
+ *   git checkout = -b --detach --force
+ *   npm run = build test dev
+ *
+ * Left of the first '=' is a command path (one or more words), right is
+ * the candidate list for that path. '#' or ';' starts a comment line and
+ * blank lines are skipped. Same fixed array + file shape as the usage
+ * counters: loaded once, no heap. */
+
+#define RICE_SPEC_MAX 64
+#define RICE_SPEC_PATH 128
+#define RICE_SPEC_WORDS 256
+
+typedef struct {
+    char path[RICE_SPEC_PATH];   /* normalized: one space between words */
+    char words[RICE_SPEC_WORDS]; /* space separated candidates */
+} spec_entry;
+
+static spec_entry specs[RICE_SPEC_MAX];
+static size_t spec_count;
+static bool specs_loaded;
+
+static bool specs_file_path(wchar_t *out, size_t cap)
+{
+    wchar_t dir[1024];
+
+    if (!rice_config_dir(dir, RICE_ARRAY_LEN(dir)))
+        return false;
+    rice_path_join(out, cap, dir, L"specs");
+
+    return true;
+}
+
+/* Appends one word to a space separated list. False when it does not fit. */
+static bool spec_word_append(char *out, size_t cap, size_t *used,
+                             const char *word, size_t len)
+{
+    size_t need = len + (*used > 0 ? 1 : 0);
+
+    if (*used + need >= cap)
+        return false;
+    if (*used > 0)
+        out[(*used)++] = ' ';
+    memcpy(out + *used, word, len);
+    *used += len;
+    out[*used] = 0;
+    return true;
+}
+
+/* Copies the words of text[0..end) into out, single spaced. False when the
+ * result is empty or does not fit. */
+static bool spec_parse_path(const char *text, const char *end, char *out,
+                            size_t cap)
+{
+    size_t used = 0;
+
+    out[0] = 0;
+    while (text < end) {
+        const char *word;
+        size_t len;
+
+        while (text < end && (*text == ' ' || *text == '\t'))
+            text++;
+        if (text >= end)
+            break;
+        word = text;
+        while (text < end && *text != ' ' && *text != '\t')
+            text++;
+        len = (size_t)(text - word);
+        if (!spec_word_append(out, cap, &used, word, len))
+            return false;
+    }
+    return used > 0;
+}
+
+/* Same for the candidate list right of '='. Words past the limit are
+ * dropped, the ones that fit are kept. */
+static bool spec_parse_words(const char *text, char *out, size_t cap)
+{
+    size_t used = 0;
+
+    out[0] = 0;
+    for (;;) {
+        const char *word;
+        size_t len;
+
+        while (*text == ' ' || *text == '\t')
+            text++;
+        if (*text == 0 || *text == '\r' || *text == '\n')
+            break;
+        word = text;
+        while (*text && *text != ' ' && *text != '\t' && *text != '\r' &&
+               *text != '\n')
+            text++;
+        len = (size_t)(text - word);
+        if (!spec_word_append(out, cap, &used, word, len))
+            break;
+    }
+    return used > 0;
+}
+
+static void specs_load(void)
+{
+    wchar_t path[1024];
+    FILE *file;
+    char line[512];
+
+    if (specs_loaded)
+        return;
+    specs_loaded = true;
+    spec_count = 0;
+    if (!specs_file_path(path, RICE_ARRAY_LEN(path)))
+        return;
+    file = _wfopen(path, L"rb");
+    if (!file)
+        return;
+    while (spec_count < RICE_SPEC_MAX && fgets(line, sizeof(line), file)) {
+        spec_entry entry;
+        char *text = line;
+        char *eq;
+
+        memset(&entry, 0, sizeof(entry));
+        while (*text == ' ' || *text == '\t')
+            text++;
+        if (*text == 0 || *text == '\r' || *text == '\n' || *text == '#' ||
+            *text == ';')
+            continue;
+        eq = strchr(text, '=');
+        if (!eq)
+            continue;
+        if (!spec_parse_path(text, eq, entry.path, sizeof(entry.path)))
+            continue;
+        if (!spec_parse_words(eq + 1, entry.words, sizeof(entry.words)))
+            continue;
+        specs[spec_count++] = entry;
+    }
+    fclose(file);
+}
+
+static size_t spec_words(const char *text)
+{
+    size_t words = 0;
+
+    while (*text) {
+        while (*text == ' ')
+            text++;
+        if (!*text)
+            break;
+        words++;
+        while (*text && *text != ' ')
+            text++;
+    }
+    return words;
+}
+
+/* True when the words of `path` are the first words of line[0..len). */
+static bool spec_path_prefix(const char *line, size_t len, const char *path)
+{
+    size_t at = 0;
+
+    while (*path) {
+        size_t word_at, word_len;
+
+        while (*path == ' ')
+            path++;
+        if (!*path)
+            break;
+        while (at < len && (line[at] == ' ' || line[at] == '\t'))
+            at++;
+        if (at >= len)
+            return false;
+        word_at = at;
+        while (at < len && line[at] != ' ' && line[at] != '\t')
+            at++;
+        word_len = 0;
+        while (path[word_len] && path[word_len] != ' ')
+            word_len++;
+        if (at - word_at != word_len ||
+            _strnicmp(line + word_at, path, word_len) != 0)
+            return false;
+        path += word_len;
+    }
+    return true;
+}
+
+/* Candidates from the longest spec path matching the line before the token:
+ * `git checkout -` reads `git checkout`'s options, `git ch` reads `git`'s
+ * subcommands. Words already offered by another source are skipped. */
+static size_t spec_matches(path_match **matches, size_t count, size_t *cap,
+                           const char *line, size_t start, const char *token)
+{
+    const spec_entry *best = NULL;
+    size_t best_words = 0;
+    size_t token_len = strlen(token);
+    size_t path_len = start;
+    size_t i;
+
+    while (path_len > 0 &&
+           (line[path_len - 1] == ' ' || line[path_len - 1] == '\t'))
+        path_len--;
+    if (path_len == 0)
+        return count;
+    specs_load();
+    for (i = 0; i < spec_count; i++) {
+        size_t words = spec_words(specs[i].path);
+
+        if (words <= best_words)
+            continue;
+        if (spec_path_prefix(line, path_len, specs[i].path)) {
+            best = &specs[i];
+            best_words = words;
+        }
+    }
+    if (!best)
+        return count;
+    {
+        const char *at = best->words;
+
+        while (*at) {
+            const char *end;
+            size_t len;
+
+            while (*at == ' ')
+                at++;
+            if (!*at)
+                break;
+            end = at;
+            while (*end && *end != ' ')
+                end++;
+            len = (size_t)(end - at);
+            if (len >= token_len && _strnicmp(at, token, token_len) == 0) {
+                wchar_t *wide = utf8_range_to_wide(at, len);
+
+                if (wide) {
+                    size_t m;
+                    bool seen = false;
+
+                    for (m = 0; m < count; m++)
+                        if (_wcsicmp((*matches)[m].name, wide) == 0) {
+                            seen = true;
+                            break;
+                        }
+                    if (!seen)
+                        match_add(matches, &count, cap, wide, false);
+                    free(wide);
+                }
+            }
+            at = end;
+        }
+    }
+    return count;
+}
+
 /* How often and how recently a command was used. */
 static unsigned long long match_score(const wchar_t *name)
 {
@@ -5672,8 +5931,8 @@ static void editor_complete(line_editor *ed, const char *prompt)
     if (start == 0 && sep_idx == (size_t)-1)
         count = path_command_matches(&matches, count, &cap, leaf, leaf_len);
 
-    /* Past the command word: cached options of the command and words that
-     * followed the same text before. */
+    /* Past the command word: spec candidates for the command path, cached
+     * options of the command and words that followed the same text before. */
     if (start > 0) {
         char token_utf8[RICE_MENU_NAME];
         size_t token_bytes = ed->cursor - start;
@@ -5682,6 +5941,8 @@ static void editor_complete(line_editor *ed, const char *prompt)
             token_bytes = sizeof(token_utf8) - 1;
         memcpy(token_utf8, ed->buf + start, token_bytes);
         token_utf8[token_bytes] = 0;
+        count = spec_matches(&matches, count, &cap, ed->buf, start,
+                             token_utf8);
         count = flag_matches(&matches, count, &cap, ed->buf, start,
                              token_utf8);
         count = history_token_matches(&matches, count, &cap, ed->buf, start,

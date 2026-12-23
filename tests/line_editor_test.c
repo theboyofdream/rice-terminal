@@ -1660,6 +1660,76 @@ int main(void)
         (void)out;
     }
 
+    /* declarative completion specs from config\specs */
+    {
+        wchar_t save[1024];
+        wchar_t tmp[MAX_PATH];
+        wchar_t dir[1024];
+        wchar_t path[1024];
+        FILE *file;
+        DWORD got = GetEnvironmentVariableW(L"LOCALAPPDATA", save,
+                                            RICE_ARRAY_LEN(save));
+
+        GetTempPathW(MAX_PATH, tmp);
+        SetEnvironmentVariableW(L"LOCALAPPDATA", tmp);
+        _snwprintf(dir, RICE_ARRAY_LEN(dir), L"%s\\rice\\config", tmp);
+        dir[RICE_ARRAY_LEN(dir) - 1] = 0;
+        SHCreateDirectoryExW(NULL, dir, NULL);
+        _snwprintf(path, RICE_ARRAY_LEN(path), L"%s\\specs", dir);
+        path[RICE_ARRAY_LEN(path) - 1] = 0;
+        file = _wfopen(path, L"wb");
+        if (file) {
+            fputs("# comment line\n"
+                  "; the other comment style\n"
+                  "\n"
+                  "git = add branch checkout commit\n"
+                  "git   checkout\t=  -b\n"
+                  "git sub = one two\n"
+                  "git remote = add remove\n"
+                  "npm run = build test\n", file);
+            fclose(file);
+        }
+        specs_loaded = false;
+        router_history_count = 0;
+        enter(L"");
+        run("spec completes a subcommand", "git ch\t\r", "git checkout", 0);
+        run("spec completes an option", "git checkout -\t\r",
+            "git checkout -b", 0);
+        run("longest spec path wins", "git sub o\t\r", "git sub one", 0);
+        run("spec skips non-extending words", "git remote x\t\r",
+            "git remote x", 0);
+        run("spec match is case-insensitive", "GIT CH\t\r", "GIT checkout", 0);
+        if (spec_count != 5 || strcmp(specs[1].path, "git checkout") != 0 ||
+            strcmp(specs[1].words, "-b") != 0) {
+            printf("FAIL %-44s count %d path \"%s\" words \"%s\"\n",
+                   "specs file parses", (int)spec_count,
+                   spec_count > 1 ? specs[1].path : "",
+                   spec_count > 1 ? specs[1].words : "");
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "specs file parses");
+        }
+        DeleteFileW(path);
+        specs_loaded = false;
+        spec_count = 0;
+        run("missing specs file changes nothing", "git ch\t\r", "git ch", 0);
+        router_history_count = 0;
+        specs_loaded = false;
+        spec_count = 0;
+        if (got)
+            SetEnvironmentVariableW(L"LOCALAPPDATA", save);
+        else
+            SetEnvironmentVariableW(L"LOCALAPPDATA", NULL);
+        RemoveDirectoryW(dir);
+        {
+            wchar_t sub[1024];
+
+            _snwprintf(sub, RICE_ARRAY_LEN(sub), L"%s\\rice", tmp);
+            sub[RICE_ARRAY_LEN(sub) - 1] = 0;
+            RemoveDirectoryW(sub);
+        }
+    }
+
     /* next-command ghost from transitions */
     {
         wchar_t save[1024];

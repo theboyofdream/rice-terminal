@@ -82,6 +82,10 @@ mode and runs its own line editor on top of it.
 - Argument completion past the command word: cached options (`--verb` from
   the command's help) and words that followed the same text in history
   (`git ch` offers `checkout`).
+- Spec-driven argument completion: `config\specs` maps a command path to
+  candidate words (`git checkout = -b --detach`), so `git ch` offers
+  `checkout` and `git checkout -` offers its options. The longest matching
+  path wins.
 - Implicit directory list: while the line is a single path token, matching
   entries are listed under the prompt. Enter navigates into the selection,
   Tab completes it, Space completes only an entry highlighted with Up/Down,
@@ -296,6 +300,24 @@ resize  = resize.cur
 journal = on
 ```
 
+`config\specs` (next to `config.ini`) teaches argument completion commands
+the help probes cannot describe. One entry per line:
+
+```text
+# <command path> = <candidate words>
+git = add branch checkout commit push
+git checkout = -b --detach --force
+npm run = build test dev
+```
+
+`#` or `;` starts a comment line and blank lines are skipped. Left of the
+first `=` is the command path (one or more whitespace-separated words),
+right is the candidate list for it. Matching is case-insensitive, the
+longest matching path wins (so `git checkout` entries beat `git`), and
+multiple spaces do not matter. At most 64 entries are kept, 128 bytes per
+path and 256 bytes of candidates per entry; a line that does not fit is
+skipped or truncated safely.
+
 ## Build and tests
 
 - C11, Clang, `-Os -flto`, lld; `rice.exe` must stay under 200 KiB
@@ -318,6 +340,5 @@ journal = on
 
 - A POSIX backend behind the same `pty`/`console` interfaces (the router
   targets cmd and pwsh; there is no POSIX pty/console layer yet).
-- Subcommand-aware completion specs (beyond cached options and history).
 - Tab width (no prompt surface uses it yet).
 - Relocating the data directories beyond `RICE_SESSION_DIR`.

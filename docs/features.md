@@ -52,6 +52,9 @@ mode and runs its own line editor on top of it.
   `Ctrl+C` (cancel).
 - Unbound control keys are shown in caret form (`^X`) like the shells do,
   instead of being swallowed.
+- Key bindings are configurable: `[keys]` in `config.ini` maps an action to
+  a key (`history-search = ctrl-s`) on top of the defaults above. Unknown
+  actions and keys are ignored.
 - Inline ghost suggestion from history: the most recent entry extending the
   line is drawn dim after the cursor; Right at the end of the line accepts
   it; Esc dismisses it.
@@ -253,6 +256,9 @@ skip       = foo,bar ; commands never probed
 [completion]
 hidden = off        ; hidden and system files in the lists
 
+[keys]              ; line editor bindings: action = key
+history-search = ctrl-s
+
 [theme]             ; SGR parameters, e.g. 36 = cyan; empty or "default"
 prompt     = 36     ; keeps the terminal's own colour
 suggestion = 90
@@ -313,6 +319,5 @@ journal = on
 - Subcommand-aware completion specs (beyond cached options and history).
 - Full-text documentation index (help searches the cached usage lines and
   options today).
-- A key bindings table (`[keys] action = key`).
 - Tab width (no prompt surface uses it yet).
 - Relocating the data directories beyond `RICE_SESSION_DIR`.

@@ -1446,7 +1446,9 @@ int main(void)
                   "[shell]\ncmd = C:\\bin\\cmd.exe\n"
                   "[cursor]\nshape = underline\nblink_ms = 0\nenabled = on\n"
                   "theme = minimal\nscale = 1.5\n"
-                  "[cursor.overrides]\ndefault = arrow.cur\ntext = ibeam.ani\n", file);
+                  "[cursor.overrides]\ndefault = arrow.cur\ntext = ibeam.ani\n"
+                  "[keys]\nhistory-search = ctrl-s\nmove-left = right\n",
+                  file);
             fclose(file);
         }
         rice_config_load(&cfg);
@@ -1460,10 +1462,15 @@ int main(void)
             !cfg.show_hidden || !cfg.cursor_enabled ||
             strcmp(cfg.cursor_theme, "minimal") != 0 || cfg.cursor_scale != 1.5 ||
             strcmp(cfg.cursor_default, "arrow.cur") != 0 ||
-            strcmp(cfg.cursor_text, "ibeam.ani") != 0 || cfg.cursor_link[0]) {
-            printf("FAIL %-44s rows %d fuzzy %d prompt %s cmd %s\n",
+            strcmp(cfg.cursor_text, "ibeam.ani") != 0 || cfg.cursor_link[0] ||
+            cfg.key_count != 2 ||
+            strcmp(cfg.keys[0].action, "history-search") != 0 ||
+            strcmp(cfg.keys[0].key, "ctrl-s") != 0 ||
+            strcmp(cfg.keys[1].action, "move-left") != 0 ||
+            strcmp(cfg.keys[1].key, "right") != 0) {
+            printf("FAIL %-44s rows %d fuzzy %d prompt %s cmd %s keys %d\n",
                    "config file parsed", cfg.menu_rows, cfg.fuzzy,
-                   cfg.color_prompt, cfg.cmd_shell);
+                   cfg.color_prompt, cfg.cmd_shell, cfg.key_count);
             failures++;
         } else {
             printf("ok   %-44s\n", "config file parsed");
@@ -1829,6 +1836,37 @@ int main(void)
         } else {
             printf("ok   %-44s\n", "path ghost is gray");
         }
+        router_history_count = 0;
+    }
+
+    /* [keys] rebinds the line editor; defaults stay for keys not overridden */
+    {
+        rice_config_defaults(&router_config);
+        router_history_count = 0;
+        router_history_add("first", 5, true);
+        router_history_add("second", 6, true);
+
+        strcpy(router_config.keys[0].action, "history-prev");
+        strcpy(router_config.keys[0].key, "ctrl-y");
+        router_config.key_count = 1;
+        run("keys: ctrl+y recalls history", "\x19\r", "second", 0);
+
+        rice_config_defaults(&router_config);
+        strcpy(router_config.keys[0].action, "history-search");
+        strcpy(router_config.keys[0].key, "ctrl-s");
+        strcpy(router_config.keys[1].action, "move-left");
+        strcpy(router_config.keys[1].key, "ctrl-r");
+        router_config.key_count = 2;
+        run("keys: ctrl+s searches", "\x13\r", "second", 0);
+        run("keys: ctrl+r rebound", "\x12\r", "", 0);
+
+        rice_config_defaults(&router_config);
+        strcpy(router_config.keys[0].action, "move-left");
+        strcpy(router_config.keys[0].key, "right");
+        router_config.key_count = 1;
+        run("keys: right moves left", "ab\x1b[CX\r", "aXb", 0);
+
+        rice_config_defaults(&router_config);
         router_history_count = 0;
     }
 

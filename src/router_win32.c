@@ -2408,6 +2408,217 @@ typedef enum {
     EDIT_NAVIGATE, /* Enter changed the directory; reprint the prompt */
 } edit_action;
 
+/* ---------------------------------------------------------------- */
+/* key bindings                                                      */
+/* ---------------------------------------------------------------- */
+
+/* What a bound key does. [keys] action = key in config.ini overrides the
+ * defaults below; unknown actions and keys are ignored. */
+typedef enum {
+    ACTION_NONE = 0,
+    ACTION_ACCEPT,
+    ACTION_CANCEL,
+    ACTION_COMPLETE,
+    ACTION_BACKSPACE,
+    ACTION_DELETE_CHAR,
+    ACTION_KILL_LINE,
+    ACTION_KILL_WORD,
+    ACTION_KILL_BEFORE,
+    ACTION_CLEAR_SCREEN,
+    ACTION_PASTE,
+    ACTION_TRANSPOSE,
+    ACTION_HISTORY_PREV,
+    ACTION_HISTORY_NEXT,
+    ACTION_HISTORY_SEARCH,
+    ACTION_MOVE_HOME,
+    ACTION_MOVE_END,
+    ACTION_MOVE_LEFT,
+    ACTION_MOVE_RIGHT,
+    ACTION_MOVE_WORD_LEFT,
+    ACTION_MOVE_WORD_RIGHT,
+} editor_action_id;
+
+typedef struct {
+    const char *name;
+    editor_action_id action;
+} action_name;
+
+static const action_name action_names[] = {
+    { "accept-line", ACTION_ACCEPT },
+    { "cancel-line", ACTION_CANCEL },
+    { "complete", ACTION_COMPLETE },
+    { "backspace", ACTION_BACKSPACE },
+    { "delete-char", ACTION_DELETE_CHAR },
+    { "kill-line", ACTION_KILL_LINE },
+    { "kill-word", ACTION_KILL_WORD },
+    { "kill-before", ACTION_KILL_BEFORE },
+    { "clear-screen", ACTION_CLEAR_SCREEN },
+    { "paste", ACTION_PASTE },
+    { "transpose", ACTION_TRANSPOSE },
+    { "history-prev", ACTION_HISTORY_PREV },
+    { "history-next", ACTION_HISTORY_NEXT },
+    { "history-search", ACTION_HISTORY_SEARCH },
+    { "move-home", ACTION_MOVE_HOME },
+    { "move-end", ACTION_MOVE_END },
+    { "move-left", ACTION_MOVE_LEFT },
+    { "move-right", ACTION_MOVE_RIGHT },
+    { "move-word-left", ACTION_MOVE_WORD_LEFT },
+    { "move-word-right", ACTION_MOVE_WORD_RIGHT },
+};
+
+typedef struct {
+    unsigned char byte;
+    editor_action_id action;
+} byte_binding;
+
+/* What a plain byte does by default; 0x08 and 0x0a share the bindings of
+ * 0x7f and 0x0d so both encodings of Backspace and Enter work. */
+static const byte_binding byte_defaults[] = {
+    { 0x0d, ACTION_ACCEPT },       { 0x0a, ACTION_ACCEPT },
+    { 0x03, ACTION_CANCEL },       { 0x09, ACTION_COMPLETE },
+    { 0x7f, ACTION_BACKSPACE },    { 0x08, ACTION_BACKSPACE },
+    { 0x04, ACTION_DELETE_CHAR },  { 0x0b, ACTION_KILL_LINE },
+    { 0x17, ACTION_KILL_WORD },    { 0x15, ACTION_KILL_BEFORE },
+    { 0x0c, ACTION_CLEAR_SCREEN }, { 0x16, ACTION_PASTE },
+    { 0x14, ACTION_TRANSPOSE },    { 0x10, ACTION_HISTORY_PREV },
+    { 0x0e, ACTION_HISTORY_NEXT }, { 0x12, ACTION_HISTORY_SEARCH },
+    { 0x01, ACTION_MOVE_HOME },    { 0x05, ACTION_MOVE_END },
+    { 0x02, ACTION_MOVE_LEFT },    { 0x06, ACTION_MOVE_RIGHT },
+};
+
+typedef struct {
+    const char *name;
+    editor_action_id action;
+} sequence_binding;
+
+/* Escape sequences by the name config.ini uses for them. */
+static const sequence_binding sequence_defaults[] = {
+    { "up", ACTION_HISTORY_PREV },
+    { "down", ACTION_HISTORY_NEXT },
+    { "left", ACTION_MOVE_LEFT },
+    { "right", ACTION_MOVE_RIGHT },
+    { "home", ACTION_MOVE_HOME },
+    { "end", ACTION_MOVE_END },
+    { "delete", ACTION_DELETE_CHAR },
+    { "ctrl-left", ACTION_MOVE_WORD_LEFT },
+    { "ctrl-right", ACTION_MOVE_WORD_RIGHT },
+};
+
+static unsigned char byte_action[256];
+static editor_action_id sequence_action[RICE_ARRAY_LEN(sequence_defaults)];
+
+/* Trimmed, lower-cased copy of a binding name. */
+static void binding_name(char *out, size_t cap, const char *name)
+{
+    size_t len;
+    size_t i;
+
+    while (*name == ' ' || *name == '\t')
+        name++;
+    len = strlen(name);
+    while (len && (name[len - 1] == ' ' || name[len - 1] == '\t'))
+        len--;
+    if (len >= cap)
+        len = cap - 1;
+    for (i = 0; i < len; i++)
+        out[i] = (char)tolower((unsigned char)name[i]);
+    out[len] = 0;
+}
+
+static editor_action_id action_by_name(const char *name)
+{
+    char norm[RICE_KEY_ACTION_MAX];
+    size_t i;
+
+    binding_name(norm, sizeof(norm), name);
+    for (i = 0; i < RICE_ARRAY_LEN(action_names); i++)
+        if (strcmp(norm, action_names[i].name) == 0)
+            return action_names[i].action;
+    return ACTION_NONE;
+}
+
+static int sequence_by_name(const char *name)
+{
+    char norm[RICE_KEY_NAME_MAX];
+    size_t i;
+
+    binding_name(norm, sizeof(norm), name);
+    for (i = 0; i < RICE_ARRAY_LEN(sequence_defaults); i++)
+        if (strcmp(norm, sequence_defaults[i].name) == 0)
+            return (int)i;
+    return -1;
+}
+
+/* A single byte key name, or -1 for a sequence (or an unknown name). */
+static int byte_by_name(const char *name)
+{
+    char norm[RICE_KEY_NAME_MAX];
+
+    binding_name(norm, sizeof(norm), name);
+    if (strcmp(norm, "tab") == 0)
+        return 0x09;
+    if (strcmp(norm, "enter") == 0 || strcmp(norm, "return") == 0)
+        return 0x0d;
+    if (strcmp(norm, "esc") == 0 || strcmp(norm, "escape") == 0)
+        return 0x1b;
+    if (strcmp(norm, "backspace") == 0)
+        return 0x7f;
+    if (strcmp(norm, "space") == 0)
+        return 0x20;
+    if (strncmp(norm, "ctrl-", 5) == 0 && norm[5] && !norm[6]) {
+        if (norm[5] >= 'a' && norm[5] <= 'z')
+            return norm[5] - 'a' + 1;
+        if (norm[5] == '?')
+            return 0x7f;
+    }
+    return -1;
+}
+
+/* Defaults, then the [keys] overrides in file order (later wins). Rebuilt at
+ * the start of every read_line so tests and reloads see new config. */
+static void editor_keys_load(const rice_config *cfg)
+{
+    size_t i;
+
+    memset(byte_action, 0, sizeof(byte_action));
+    for (i = 0; i < RICE_ARRAY_LEN(byte_defaults); i++)
+        byte_action[byte_defaults[i].byte] =
+            (unsigned char)byte_defaults[i].action;
+    for (i = 0; i < RICE_ARRAY_LEN(sequence_defaults); i++)
+        sequence_action[i] = sequence_defaults[i].action;
+
+    for (i = 0; i < RICE_KEY_PAIRS; i++) {
+        editor_action_id action;
+        int slot;
+
+        if ((int)i >= cfg->key_count)
+            break;
+        action = action_by_name(cfg->keys[i].action);
+        if (action == ACTION_NONE)
+            continue;
+        slot = byte_by_name(cfg->keys[i].key);
+        if (slot >= 0) {
+            byte_action[slot] = (unsigned char)action;
+            continue;
+        }
+        slot = sequence_by_name(cfg->keys[i].key);
+        if (slot >= 0)
+            sequence_action[slot] = action;
+    }
+}
+
+/* Whether any byte is bound to `action`; the search's fallback keys only
+ * apply when the action has no binding at all. */
+static bool action_bound(editor_action_id action)
+{
+    int i;
+
+    for (i = 0; i < 256; i++)
+        if (byte_action[i] == (unsigned char)action)
+            return true;
+    return false;
+}
+
 static char stash[4096];
 static size_t stash_len;
 static bool swallow_lf;
@@ -4292,19 +4503,19 @@ typedef enum {
 static search_action editor_search_key(line_editor *ed, const char *prompt,
                                        unsigned char byte)
 {
-    switch (byte) {
-    case 0x12: /* Ctrl+R: next older match */
+    bool next_match = byte_action[byte] == ACTION_HISTORY_SEARCH ||
+                      (!action_bound(ACTION_HISTORY_SEARCH) && byte == 0x12);
+    bool query_back = byte_action[byte] == ACTION_BACKSPACE ||
+                      (!action_bound(ACTION_BACKSPACE) &&
+                       (byte == 0x7f || byte == 0x08));
+
+    if (next_match) {
         editor_search_next(ed, prompt);
         return SEARCH_HANDLED;
+    }
+    switch (byte) {
     case 0x07: /* Ctrl+G */
         editor_search_cancel(ed, prompt);
-        return SEARCH_HANDLED;
-    case 0x7f:
-    case 0x08:
-        if (ed->search_len > 0) {
-            ed->search[--ed->search_len] = 0;
-            editor_search_query(ed, prompt);
-        }
         return SEARCH_HANDLED;
     case '\r':
     case '\n':
@@ -4318,6 +4529,13 @@ static search_action editor_search_key(line_editor *ed, const char *prompt,
         editor_redraw(ed, prompt, false);
         return SEARCH_HANDLED;
     default:
+        if (query_back) {
+            if (ed->search_len > 0) {
+                ed->search[--ed->search_len] = 0;
+                editor_search_query(ed, prompt);
+            }
+            return SEARCH_HANDLED;
+        }
         if (byte >= 0x20 && byte < 0x7f) {
             if (ed->search_len + 1 < sizeof(ed->search)) {
                 ed->search[ed->search_len++] = (char)byte;
@@ -5584,18 +5802,144 @@ static bool ctrl_motion(const char *params)
     return strcmp(params, "5") == 0 || strcmp(params, "1;5") == 0;
 }
 
-static void editor_escape_key(line_editor *ed, const char *params, char final,
-                              const char *prompt)
+static edit_action editor_move_left(line_editor *ed, const char *prompt,
+                                    bool word)
 {
-    /* While the search shows a match instead of the line, arrow keys must not
-     * edit the hidden buffer. */
-    if (ed->search_active)
-        return;
-    ed->tab_armed = false;
-    ed->suggestion_dismissed = false;
+    /* With a highlighted list entry, Left leaves one path segment
+     * (yazi-style) when configured; otherwise it moves the cursor. */
+    if (router_cfg()->menu_arrows && ed->cursor == ed->len &&
+        ed->menu.open && ed->menu.moved && ed->menu.count > 0 &&
+        editor_menu_back(ed, prompt))
+        return EDIT_NONE;
+    {
+        size_t pos = word ? editor_word_left(ed)
+                          : utf8_prev(ed->buf, ed->cursor);
 
-    switch (final) {
-    case 'A':
+        if (pos != ed->cursor) {
+            ed->cursor = pos;
+            editor_redraw(ed, prompt, false);
+        }
+    }
+    return EDIT_NONE;
+}
+
+static edit_action editor_move_right(line_editor *ed, const char *prompt,
+                                     bool word)
+{
+    /* Right takes what is most explicit: a list entry the user highlighted,
+     * then the inline suggestion, then the list's first entry. */
+    if (ed->cursor == ed->len && router_cfg()->menu_arrows &&
+        ed->menu.open && ed->menu.moved && ed->menu.count > 0) {
+        editor_menu_enter(ed, prompt);
+    } else if (ed->cursor == ed->len && ed->suggestion_len) {
+        editor_insert(ed, ed->suggestion, ed->suggestion_len);
+        ed->suggestion_len = 0;
+        editor_redraw(ed, prompt, false);
+    } else if (ed->cursor == ed->len && router_cfg()->menu_arrows &&
+               ed->menu.open && ed->menu.count > 0) {
+        editor_menu_enter(ed, prompt);
+    } else {
+        size_t pos = word ? editor_word_right(ed)
+                          : (ed->cursor < ed->len
+                                 ? utf8_step(ed->buf, ed->len, ed->cursor)
+                                 : ed->len);
+
+        if (pos != ed->cursor) {
+            ed->cursor = pos;
+            editor_redraw(ed, prompt, false);
+        }
+    }
+    return EDIT_NONE;
+}
+
+/* Runs one bound action. Each branch is the body the raw byte switch used to
+ * have, so the default tables keep the exact old behavior. */
+static edit_action editor_run_action(line_editor *ed, const char *prompt,
+                                     editor_action_id action)
+{
+    switch (action) {
+    case ACTION_ACCEPT:
+        ed->tab_armed = false;
+        if (editor_menu_accept(ed))
+            return EDIT_NAVIGATE;
+        return EDIT_SUBMIT_CR;
+    case ACTION_CANCEL:
+        return EDIT_CANCEL;
+    case ACTION_COMPLETE:
+        if (ed->menu.open)
+            editor_menu_complete(ed, prompt);
+        else
+            editor_complete(ed, prompt);
+        return EDIT_NONE;
+    case ACTION_BACKSPACE:
+        if (ed->cursor > 0) {
+            size_t prev = utf8_prev(ed->buf, ed->cursor);
+
+            editor_delete(ed, prev, ed->cursor);
+            editor_redraw(ed, prompt, false);
+        }
+        return EDIT_NONE;
+    case ACTION_DELETE_CHAR:
+        if (ed->cursor < ed->len) {
+            editor_delete(ed, ed->cursor,
+                          utf8_step(ed->buf, ed->len, ed->cursor));
+            editor_redraw(ed, prompt, false);
+        } else if (ed->len == 0) {
+            editor_beep(ed);
+        }
+        return EDIT_NONE;
+    case ACTION_KILL_LINE:
+        if (ed->cursor < ed->len) {
+            ed->len = ed->cursor;
+            ed->buf[ed->len] = 0;
+            editor_redraw(ed, prompt, false);
+        }
+        return EDIT_NONE;
+    case ACTION_KILL_WORD:
+        if (ed->cursor > 0) {
+            size_t target = editor_word_left(ed);
+
+            if (target != ed->cursor) {
+                editor_delete(ed, target, ed->cursor);
+                editor_redraw(ed, prompt, false);
+            }
+        }
+        return EDIT_NONE;
+    case ACTION_KILL_BEFORE:
+        if (ed->cursor > 0) {
+            editor_delete(ed, 0, ed->cursor);
+            editor_redraw(ed, prompt, false);
+        }
+        return EDIT_NONE;
+    case ACTION_CLEAR_SCREEN:
+        sink_write(ed->out, "\x1b[2J\x1b[H");
+        editor_redraw(ed, prompt, true);
+        return EDIT_NONE;
+    case ACTION_PASTE:
+        editor_paste(ed, prompt);
+        return EDIT_NONE;
+    case ACTION_TRANSPOSE: {
+        size_t mid;
+        size_t left;
+        size_t right;
+        size_t first;
+        char pair[8];
+
+        if (ed->len < 2 || ed->cursor == 0)
+            return EDIT_NONE;
+        mid = ed->cursor < ed->len ? ed->cursor
+                                   : utf8_prev(ed->buf, ed->len);
+        left = utf8_prev(ed->buf, mid);
+        right = mid < ed->len ? utf8_step(ed->buf, ed->len, mid) : ed->len;
+        first = right - mid;
+        memcpy(pair, ed->buf + mid, first);
+        memcpy(pair + first, ed->buf + left, mid - left);
+        if (editor_replace(ed, left, right, pair, first + (mid - left)))
+            editor_redraw(ed, prompt, false);
+        return EDIT_NONE;
+    }
+    case ACTION_HISTORY_PREV:
+        ed->suggestion_dismissed = false;
         if (ed->menu.open) {
             /* First press highlights the last entry, like a dropdown. */
             if (!ed->menu.moved) {
@@ -5609,8 +5953,9 @@ static void editor_escape_key(line_editor *ed, const char *params, char final,
         } else {
             editor_history(ed, -1, prompt);
         }
-        break;
-    case 'B':
+        return EDIT_NONE;
+    case ACTION_HISTORY_NEXT:
+        ed->suggestion_dismissed = false;
         if (ed->menu.open) {
             /* First press highlights the first entry. */
             if (!ed->menu.moved) {
@@ -5624,94 +5969,96 @@ static void editor_escape_key(line_editor *ed, const char *params, char final,
         } else {
             editor_history(ed, 1, prompt);
         }
-        break;
-    case 'D':
-        /* With a highlighted list entry, Left leaves one path segment
-         * (yazi-style) when configured; otherwise it moves the cursor. */
-        if (router_cfg()->menu_arrows && ed->cursor == ed->len &&
-            ed->menu.open && ed->menu.moved && ed->menu.count > 0 &&
-            editor_menu_back(ed, prompt))
-            break;
-        {
-            size_t pos = ctrl_motion(params)
-                             ? editor_word_left(ed)
-                             : utf8_prev(ed->buf, ed->cursor);
-
-            if (pos != ed->cursor) {
-                ed->cursor = pos;
-                editor_redraw(ed, prompt, false);
-            }
-        }
-        break;
-    case 'C':
-        /* Right takes what is most explicit: a list entry the user
-         * highlighted, then the inline suggestion, then the list's first
-         * entry. */
-        if (ed->cursor == ed->len && router_cfg()->menu_arrows &&
-            ed->menu.open && ed->menu.moved && ed->menu.count > 0) {
-            editor_menu_enter(ed, prompt);
-        } else if (ed->cursor == ed->len && ed->suggestion_len) {
-            editor_insert(ed, ed->suggestion, ed->suggestion_len);
-            ed->suggestion_len = 0;
-            editor_redraw(ed, prompt, false);
-        } else if (ed->cursor == ed->len && router_cfg()->menu_arrows &&
-                   ed->menu.open && ed->menu.count > 0) {
-            editor_menu_enter(ed, prompt);
-        } else {
-            size_t pos = ctrl_motion(params)
-                             ? editor_word_right(ed)
-                             : (ed->cursor < ed->len
-                                    ? utf8_step(ed->buf, ed->len, ed->cursor)
-                                    : ed->len);
-
-            if (pos != ed->cursor) {
-                ed->cursor = pos;
-                editor_redraw(ed, prompt, false);
-            }
-        }
-        break;
-    case 'H':
+        return EDIT_NONE;
+    case ACTION_HISTORY_SEARCH:
+        editor_search_start(ed, prompt);
+        return EDIT_NONE;
+    case ACTION_MOVE_HOME:
         if (ed->cursor != 0) {
             ed->cursor = 0;
             editor_redraw(ed, prompt, false);
         }
-        break;
-    case 'F':
+        return EDIT_NONE;
+    case ACTION_MOVE_END:
         if (ed->cursor != ed->len) {
             ed->cursor = ed->len;
             editor_redraw(ed, prompt, false);
         }
-        break;
-    case '~':
-        {
-            int num = atoi(params);
+        return EDIT_NONE;
+    case ACTION_MOVE_LEFT:
+        ed->suggestion_dismissed = false;
+        return editor_move_left(ed, prompt, false);
+    case ACTION_MOVE_RIGHT:
+        ed->suggestion_dismissed = false;
+        return editor_move_right(ed, prompt, false);
+    case ACTION_MOVE_WORD_LEFT:
+        return editor_move_left(ed, prompt, true);
+    case ACTION_MOVE_WORD_RIGHT:
+        return editor_move_right(ed, prompt, true);
+    case ACTION_NONE:
+    default:
+        return EDIT_NONE;
+    }
+}
 
-            if (num == 1 || num == 7) {
-                if (ed->cursor != 0) {
-                    ed->cursor = 0;
-                    editor_redraw(ed, prompt, false);
-                }
-            } else if (num == 4 || num == 8) {
-                if (ed->cursor != ed->len) {
-                    ed->cursor = ed->len;
-                    editor_redraw(ed, prompt, false);
-                }
-            } else if (num == 3 && ed->cursor < ed->len) {
-                size_t next = utf8_step(ed->buf, ed->len, ed->cursor);
+static void editor_escape_key(line_editor *ed, const char *params, char final,
+                              const char *prompt)
+{
+    const char *name = NULL;
+    int slot;
 
-                editor_delete(ed, ed->cursor, next);
-                editor_redraw(ed, prompt, false);
-            }
-        }
+    /* While the search shows a match instead of the line, arrow keys must not
+     * edit the hidden buffer. */
+    if (ed->search_active)
+        return;
+    ed->tab_armed = false;
+    ed->suggestion_dismissed = false;
+
+    switch (final) {
+    case 'A':
+        name = "up";
         break;
+    case 'B':
+        name = "down";
+        break;
+    case 'C':
+        name = ctrl_motion(params) ? "ctrl-right" : "right";
+        break;
+    case 'D':
+        name = ctrl_motion(params) ? "ctrl-left" : "left";
+        break;
+    case 'H':
+        name = "home";
+        break;
+    case 'F':
+        name = "end";
+        break;
+    case '~': {
+        int num = atoi(params);
+
+        if (num == 1 || num == 7)
+            name = "home";
+        else if (num == 4 || num == 8)
+            name = "end";
+        else if (num == 3 && ed->cursor < ed->len)
+            name = "delete";
+        break;
+    }
     default:
         break;
     }
+    if (!name)
+        return;
+    slot = sequence_by_name(name);
+    if (slot >= 0)
+        editor_run_action(ed, prompt, sequence_action[slot]);
 }
 
 static edit_action editor_feed(line_editor *ed, const char *prompt,
                                unsigned char byte)
 {
+    editor_action_id bound;
+
     if (ed->esc_state != 0) {
         if (ed->esc_state == 1) {
             if (byte == '[') {
@@ -5804,21 +6151,6 @@ static edit_action editor_feed(line_editor *ed, const char *prompt,
         ed->esc_len = 0;
         return EDIT_NONE;
     }
-    if (byte == '\r' || byte == '\n') {
-        ed->tab_armed = false;
-        if (editor_menu_accept(ed))
-            return EDIT_NAVIGATE;
-        return byte == '\r' ? EDIT_SUBMIT_CR : EDIT_SUBMIT_LF;
-    }
-    if (byte == 0x03)
-        return EDIT_CANCEL;
-    if (byte == '\t') {
-        if (ed->menu.open)
-            editor_menu_complete(ed, prompt);
-        else
-            editor_complete(ed, prompt);
-        return EDIT_NONE;
-    }
     /* Space takes the highlighted entry too (fish does the same), so the
      * selection lands in the line without running anything. Only once
      * Up/Down really highlighted one: a list that opened by itself must
@@ -5829,106 +6161,22 @@ static edit_action editor_feed(line_editor *ed, const char *prompt,
         return EDIT_NONE;
     }
 
+    /* Bound keys; the default tables reproduce the old hard-coded switch.
+     * Tab keeps the armed state editor_complete uses to list on a second
+     * press. */
+    bound = (editor_action_id)byte_action[byte];
+    if (bound != ACTION_NONE) {
+        edit_action result;
+
+        if (bound != ACTION_COMPLETE)
+            ed->tab_armed = false;
+        result = editor_run_action(ed, prompt, bound);
+        if (bound == ACTION_ACCEPT && byte == '\n' &&
+            result == EDIT_SUBMIT_CR)
+            result = EDIT_SUBMIT_LF;
+        return result;
+    }
     ed->tab_armed = false;
-    switch (byte) {
-    case 0x7f:
-    case 0x08:
-        if (ed->cursor > 0) {
-            size_t prev = utf8_prev(ed->buf, ed->cursor);
-
-            editor_delete(ed, prev, ed->cursor);
-            editor_redraw(ed, prompt, false);
-        }
-        return EDIT_NONE;
-    case 0x01: /* Ctrl+A */
-        if (ed->cursor != 0) {
-            ed->cursor = 0;
-            editor_redraw(ed, prompt, false);
-        }
-        return EDIT_NONE;
-    case 0x02: /* Ctrl+B: left */
-        editor_escape_key(ed, "", 'D', prompt);
-        return EDIT_NONE;
-    case 0x05: /* Ctrl+E */
-        if (ed->cursor != ed->len) {
-            ed->cursor = ed->len;
-            editor_redraw(ed, prompt, false);
-        }
-        return EDIT_NONE;
-    case 0x06: /* Ctrl+F: right */
-        editor_escape_key(ed, "", 'C', prompt);
-        return EDIT_NONE;
-    case 0x0e: /* Ctrl+N: next history entry, or down the list */
-        editor_escape_key(ed, "", 'B', prompt);
-        return EDIT_NONE;
-    case 0x10: /* Ctrl+P: previous history entry, or up the list */
-        editor_escape_key(ed, "", 'A', prompt);
-        return EDIT_NONE;
-    case 0x14: { /* Ctrl+T: transpose the characters around the cursor */
-        size_t mid;
-        size_t left;
-        size_t right;
-        size_t first;
-        char pair[8];
-
-        if (ed->len < 2 || ed->cursor == 0)
-            return EDIT_NONE;
-        mid = ed->cursor < ed->len ? ed->cursor
-                                   : utf8_prev(ed->buf, ed->len);
-        left = utf8_prev(ed->buf, mid);
-        right = mid < ed->len ? utf8_step(ed->buf, ed->len, mid) : ed->len;
-        first = right - mid;
-        memcpy(pair, ed->buf + mid, first);
-        memcpy(pair + first, ed->buf + left, mid - left);
-        if (editor_replace(ed, left, right, pair, first + (mid - left)))
-            editor_redraw(ed, prompt, false);
-        return EDIT_NONE;
-    }
-    case 0x0b: /* Ctrl+K */
-        if (ed->cursor < ed->len) {
-            ed->len = ed->cursor;
-            ed->buf[ed->len] = 0;
-            editor_redraw(ed, prompt, false);
-        }
-        return EDIT_NONE;
-    case 0x15: /* Ctrl+U */
-        if (ed->cursor > 0) {
-            editor_delete(ed, 0, ed->cursor);
-            editor_redraw(ed, prompt, false);
-        }
-        return EDIT_NONE;
-    case 0x16: /* Ctrl+V */
-        editor_paste(ed, prompt);
-        return EDIT_NONE;
-    case 0x17: /* Ctrl+W */
-        if (ed->cursor > 0) {
-            size_t target = editor_word_left(ed);
-
-            if (target != ed->cursor) {
-                editor_delete(ed, target, ed->cursor);
-                editor_redraw(ed, prompt, false);
-            }
-        }
-        return EDIT_NONE;
-    case 0x04: /* Ctrl+D */
-        if (ed->cursor < ed->len) {
-            editor_delete(ed, ed->cursor,
-                          utf8_step(ed->buf, ed->len, ed->cursor));
-            editor_redraw(ed, prompt, false);
-        } else if (ed->len == 0) {
-            editor_beep(ed);
-        }
-        return EDIT_NONE;
-    case 0x0c: /* Ctrl+L: clear the screen, keep the line */
-        sink_write(ed->out, "\x1b[2J\x1b[H");
-        editor_redraw(ed, prompt, true);
-        return EDIT_NONE;
-    case 0x12: /* Ctrl+R: incremental reverse history search */
-        editor_search_start(ed, prompt);
-        return EDIT_NONE;
-    default:
-        break;
-    }
 
     if (byte >= 0x20) {
         char ch = (char)byte;
@@ -5976,6 +6224,10 @@ static int read_line(sink *out, rice_console *console, const char *prompt,
 
     if (!console || cap == 0)
         return -1;
+
+    /* Cheap: the [keys] table is rebuilt per prompt so config changes (and
+     * tests) apply to the next read_line. */
+    editor_keys_load(router_cfg());
 
     /* Serve anything left over from a pasted multi-line block first:
      * returned as a line, or loaded into the next prompt for editing when

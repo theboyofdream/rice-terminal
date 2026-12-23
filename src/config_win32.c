@@ -223,6 +223,15 @@ void rice_config_load(rice_config *config)
         } else if (strcmp(section, "completion") == 0) {
             if (strcmp(key, "hidden") == 0)
                 config->show_hidden = config_flag(value);
+        } else if (strcmp(section, "keys") == 0) {
+            if (config->key_count < RICE_KEY_PAIRS) {
+                rice_key_binding *binding = &config->keys[config->key_count];
+
+                config_copy(binding->action, sizeof(binding->action), key);
+                config_copy(binding->key, sizeof(binding->key), value);
+                if (binding->action[0] && binding->key[0])
+                    config->key_count++;
+            }
         } else if (strcmp(section, "theme") == 0) {
             if (strcmp(key, "prompt") == 0)
                 config_copy(config->color_prompt,

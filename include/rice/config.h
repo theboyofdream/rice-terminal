@@ -26,6 +26,19 @@
  *   [completion]
  *   hidden = off          hidden and system files in the lists
  *
+ *   [keys]                line editor bindings: action = key
+ *   history-search = ctrl-s
+ *                         actions: accept-line cancel-line complete
+ *                         backspace delete-char kill-line kill-word
+ *                         kill-before clear-screen paste transpose
+ *                         history-prev history-next history-search
+ *                         move-home move-end move-left move-right
+ *                         move-word-left move-word-right
+ *                         keys: ctrl-a..ctrl-z, ctrl-?, tab, enter, esc,
+ *                         backspace, space, up, down, left, right, home,
+ *                         end, delete, ctrl-left, ctrl-right
+ *                         Unknown actions and keys are ignored.
+ *
  *   [theme]
  *   prompt     = 36       SGR parameters, e.g. 36 = cyan; empty or
  *   suggestion = 90       "default" keeps the terminal's own colour
@@ -66,6 +79,16 @@
 
 #include "rice/rice.h"
 
+#define RICE_KEY_PAIRS 32
+#define RICE_KEY_ACTION_MAX 32
+#define RICE_KEY_NAME_MAX 16
+
+/* One [keys] line: an action name and the key it is bound to. */
+typedef struct {
+    char action[RICE_KEY_ACTION_MAX];
+    char key[RICE_KEY_NAME_MAX];
+} rice_key_binding;
+
 typedef struct {
     /* [prompt] */
     bool suggestion;
@@ -90,6 +113,10 @@ typedef struct {
 
     /* [completion] */
     bool show_hidden;
+
+    /* [keys] line editor bindings, in file order */
+    rice_key_binding keys[RICE_KEY_PAIRS];
+    int key_count;
 
     /* [theme] SGR parameter text, empty means the default */
     char color_prompt[16];

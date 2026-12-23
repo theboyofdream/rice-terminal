@@ -20,11 +20,11 @@ $cflags = @('-std=c11', '-Os', '-flto', '-ffunction-sections',
             '-fomit-frame-pointer', '-Iinclude') + $warn
 $ldflags = @('-fuse-ld=lld', '-Wl,--gc-sections', '-s')
 
-$console = @('src/console_win32.c', 'src/install_win32.c', 'src/main.c',
-             'src/pty_win32.c', 'src/router_win32.c', 'src/session_cli_win32.c',
-             'src/session_win32.c')
-$gui = @('src/console_win32.c', 'src/gui_win32.c', 'src/pty_win32.c',
-         'src/router_win32.c', 'src/term.c')
+$console = @('src/config_win32.c', 'src/console_win32.c', 'src/install_win32.c',
+             'src/main.c', 'src/pty_win32.c', 'src/router_win32.c',
+             'src/session_cli_win32.c', 'src/session_win32.c')
+$gui = @('src/config_win32.c', 'src/console_win32.c', 'src/gui_win32.c',
+         'src/pty_win32.c', 'src/router_win32.c', 'src/term.c')
 
 function Invoke-Clang([string[]]$arguments) {
     & clang @arguments
@@ -58,7 +58,7 @@ if ($total -gt $Budget) {
 Write-Host '== line editor harness' -ForegroundColor Cyan
 Invoke-Clang (@($target, '-std=c11', '-Os', '-ffunction-sections',
                 '-fdata-sections', '-Iinclude', '-Isrc',
-                'tests/line_editor_test.c', '-o',
+                'tests/line_editor_test.c', 'src/config_win32.c', '-o',
                 "$scratch\line_editor_test.exe", '-fuse-ld=lld',
                 '-Wl,--gc-sections', '-lshell32'))
 & "$scratch\line_editor_test.exe"
@@ -69,7 +69,8 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host '== session harness' -ForegroundColor Cyan
 Invoke-Clang (@($target, '-std=c11', '-Os', '-ffunction-sections',
                 '-fdata-sections', '-Iinclude', '-Isrc',
-                'tests/session_test.c', 'src/session_win32.c', '-o',
+                'tests/session_test.c', 'src/session_win32.c',
+                'src/config_win32.c', '-o',
                 "$scratch\session_test.exe", '-fuse-ld=lld',
                 '-Wl,--gc-sections', '-lshell32', '-lole32', '-ladvapi32',
                 '-luuid'))

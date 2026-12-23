@@ -5,6 +5,7 @@
 
 #include "rice/router.h"
 
+#include "rice/config.h"
 #include "rice/pty.h"
 
 #include <windows.h>
@@ -49,6 +50,32 @@ static size_t token_length(const char *s)
     while (s[len] && s[len] != ' ' && s[len] != '\t')
         len++;
     return len;
+}
+
+/* First real command word of a line: the shell prefixes rice handles
+ * ("cmd:", "pwsh:", "ps:", "tty:") are skipped. Returns the word length,
+ * 0 when there is none, and copies the word to `out`. */
+static size_t command_word(const char *line, size_t len, char *out, size_t cap)
+{
+    size_t start = 0;
+
+    for (;;) {
+        size_t end;
+
+        while (start < len && (line[start] == ' ' || line[start] == '\t'))
+            start++;
+        end = start;
+        while (end < len && line[end] != ' ' && line[end] != '\t')
+            end++;
+        if (end == start || end - start >= cap)
+            return 0;
+        memcpy(out, line + start, end - start);
+        out[end - start] = 0;
+        if (_stricmp(out, "cmd:") != 0 && _stricmp(out, "pwsh:") != 0 &&
+            _stricmp(out, "ps:") != 0 && _stricmp(out, "tty:") != 0)
+            return end - start;
+        start = end;
+    }
 }
 
 static bool starts_with_ci(const char *s, const char *prefix)
@@ -298,6 +325,19 @@ static void decoder_flush(sink *out, child_decoder *decoder)
 /* classifiers                                                        */
 /* ------------------------------------------------------------------ */
 
+/* One config for the process, read on first use. Tests fill it directly. */
+static rice_config router_config;
+static bool router_config_loaded;
+
+static rice_config *router_cfg(void)
+{
+    if (!router_config_loaded) {
+        rice_config_load(&router_config);
+        router_config_loaded = true;
+    }
+    return &router_config;
+}
+
 /* Get-ChildItem, Write-Host, ... */
 static bool is_verb_noun(const char *token, size_t len)
 {
@@ -327,6 +367,28 @@ static bool is_verb_noun(const char *token, size_t len)
 static bool token_matches(const char *token, size_t len, const char *word)
 {
     return strlen(word) == len && _strnicmp(token, word, len) == 0;
+}
+
+/* Matches `token` against a comma (or space) separated config list. */
+static bool config_word(const char *list, const char *token, size_t len)
+{
+    const char *at = list;
+
+    while (at && *at) {
+        const char *end;
+        size_t word_len;
+
+        while (*at == ',' || *at == ' ' || *at == '\t')
+            at++;
+        end = at;
+        while (*end && *end != ',' && *end != ' ' && *end != '\t')
+            end++;
+        word_len = (size_t)(end - at);
+        if (word_len == len && _strnicmp(at, token, len) == 0)
+            return true;
+        at = end;
+    }
+    return false;
 }
 
 static const char *const cmd_words[] = {
@@ -399,10 +461,14 @@ static shell_kind classify(const char *line)
     for (i = 0; i < RICE_ARRAY_LEN(ps_alias_words); i++)
         if (token_matches(token, len, ps_alias_words[i]))
             return SHELL_PWSH;
+    if (config_word(router_cfg()->pwsh_extra, token, len))
+        return SHELL_PWSH;
 
     for (i = 0; i < RICE_ARRAY_LEN(cmd_words); i++)
         if (token_matches(token, len, cmd_words[i]))
             return SHELL_CMD;
+    if (config_word(router_cfg()->cmd_extra, token, len))
+        return SHELL_CMD;
 
     return SHELL_CMD;
 }
@@ -415,6 +481,11 @@ static const wchar_t *cmd_shell(void)
 {
     static wchar_t path[MAX_PATH];
 
+    if (router_cfg()->cmd_shell[0]) {
+        wide_from_utf8_buf(router_cfg()->cmd_shell, path, RICE_ARRAY_LEN(path));
+        if (path[0])
+            return path;
+    }
     if (!path[0]) {
         DWORD len = GetEnvironmentVariableW(L"COMSPEC", path, MAX_PATH);
         if (len == 0 || len >= MAX_PATH)
@@ -427,6 +498,11 @@ static const wchar_t *pwsh_shell(void)
 {
     static wchar_t path[MAX_PATH];
 
+    if (router_cfg()->pwsh_shell[0]) {
+        wide_from_utf8_buf(router_cfg()->pwsh_shell, path, RICE_ARRAY_LEN(path));
+        if (path[0])
+            return path;
+    }
     if (!path[0]) {
         if (SearchPathW(NULL, L"pwsh.exe", NULL, MAX_PATH, path, NULL) == 0 &&
             SearchPathW(NULL, L"powershell.exe", NULL, MAX_PATH, path, NULL) == 0)
@@ -2234,23 +2310,23 @@ static bool is_drive_change(const char *line)
 typedef struct {
     wchar_t *name;
     bool is_dir;
+    int fuzzy;                /* match quality against the pattern, higher wins */
     unsigned long long score; /* ranking weight, filled before sorting */
 } path_match;
 
 #define RICE_MENU_MAX 64
 #define RICE_MENU_NAME 128
-/* Rows the list shows at most. Keeping it short makes the list predictable
- * and the window barely moves when the selection walks it. */
-#define RICE_MENU_VISIBLE 8
 
-/* Implicit path navigation: while the line is a single path token, the
- * matching entries are listed under the prompt - directories first (Enter
- * goes into them), then files. The base is the part before the last
- * separator; names keep the casing on disk. */
+/* Suggestion list: matching entries of the line's first token. Commands
+ * come first (ranked), then directories (Enter enters them), then files. The
+ * base is the part before the last separator; names keep the casing on
+ * disk. */
 typedef struct {
     wchar_t base[1024];
     wchar_t names[RICE_MENU_MAX][RICE_MENU_NAME];
     bool is_dir[RICE_MENU_MAX];
+    bool is_cmd[RICE_MENU_MAX];
+    unsigned rank[RICE_MENU_MAX];
     int count;
     int selected;
     int top;  /* first visible row, for scrolling */
@@ -2520,16 +2596,23 @@ static bool router_history_add(const char *line, size_t len, bool ok)
     return true;
 }
 
+/* Defined with the transition store below. */
+static bool transitions_next(char *out, size_t cap);
+
 /* Suffix of the most recent history entry that starts with `line` (ASCII
  * case-insensitive, the entry's own casing is kept), or 0. Control bytes
- * never reach the screen from history. */
+ * never reach the screen from history. An empty line offers what usually
+ * follows the last command instead. */
 static size_t router_history_suggest(const char *line, size_t len, char *out,
                                      size_t cap)
 {
     size_t i;
 
-    if (len == 0)
-        return 0;
+    if (len == 0) {
+        if (!router_cfg()->transitions || !transitions_next(out, cap))
+            return 0;
+        return strlen(out);
+    }
     for (i = 0; i < len; i++)
         if ((unsigned char)line[i] < 0x20 || line[i] == 0x7f)
             return 0;
@@ -2579,7 +2662,8 @@ static void editor_update_suggestion(line_editor *ed)
     size_t len;
 
     ed->suggestion_len = 0;
-    if (ed->cursor != ed->len || ed->len == 0 || ed->suggestion_dismissed)
+    if (!router_cfg()->suggestion || ed->cursor != ed->len ||
+        ed->suggestion_dismissed)
         return;
     len = router_history_suggest(ed->buf, ed->len, ed->suggestion,
                                  sizeof(ed->suggestion));
@@ -2612,7 +2696,8 @@ static void editor_update_suggestion(line_editor *ed)
 typedef struct {
     char name[RICE_SYNTAX_NAME];
     char syntax[RICE_SYNTAX_LINE];
-    unsigned char state; /* 0 empty, 1 queued, 2 probed */
+    char flags[RICE_SYNTAX_LINE]; /* space separated options from help */
+    unsigned char state;         /* 0 empty, 1 queued, 2 probed */
 } syntax_entry;
 
 static syntax_entry syntax_cache[RICE_SYNTAX_MAX];
@@ -2671,6 +2756,28 @@ static size_t syntax_lookup(const char *name, char *out, size_t cap)
     return len;
 }
 
+/* Copies the cached options for `name`; 0 when there are none. */
+static size_t syntax_lookup_flags(const char *name, char *out, size_t cap)
+{
+    size_t i;
+    size_t len = 0;
+
+    if (!syntax_lock_ready || cap == 0)
+        return 0;
+    EnterCriticalSection(&syntax_lock);
+    for (i = 0; i < syntax_count; i++) {
+        if (syntax_cache[i].state == 2 &&
+            _stricmp(syntax_cache[i].name, name) == 0) {
+            strncpy(out, syntax_cache[i].flags, cap - 1);
+            out[cap - 1] = 0;
+            len = strlen(out);
+            break;
+        }
+    }
+    LeaveCriticalSection(&syntax_lock);
+    return len;
+}
+
 static bool syntax_file_path(wchar_t *out, size_t cap)
 {
     wchar_t dir[1024];
@@ -2701,8 +2808,8 @@ static void syntax_save_all(void)
     EnterCriticalSection(&syntax_lock);
     for (i = 0; i < syntax_count; i++)
         if (syntax_cache[i].state == 2)
-            fprintf(file, "%s\t%s\n", syntax_cache[i].name,
-                    syntax_cache[i].syntax);
+            fprintf(file, "%s\t%s\t%s\n", syntax_cache[i].name,
+                    syntax_cache[i].syntax, syntax_cache[i].flags);
     LeaveCriticalSection(&syntax_lock);
     fclose(file);
 }
@@ -2710,7 +2817,8 @@ static void syntax_save_all(void)
 /* Appends one record. Like the history, the file is append-only until it
  * grows past the cap; a duplicate name is skipped on load. Runs in the
  * worker, never at the prompt. */
-static void syntax_save_entry(const char *name, const char *syntax)
+static void syntax_save_entry(const char *name, const char *syntax,
+                              const char *flags)
 {
     wchar_t dir[1024];
     wchar_t path[1024];
@@ -2727,7 +2835,7 @@ static void syntax_save_entry(const char *name, const char *syntax)
     if (file) {
         if (fresh)
             fputs(RICE_SYNTAX_HEADER "\n", file);
-        fprintf(file, "%s\t%s\n", name, syntax);
+        fprintf(file, "%s\t%s\t%s\n", name, syntax, flags);
         fclose(file);
     }
     if (!GetFileAttributesExW(path, GetFileExInfoStandard, &info))
@@ -2766,15 +2874,24 @@ static void syntax_load(void)
         if (!tab || tab == line)
             continue;
         *tab = 0;
-        if (strlen(line) >= RICE_SYNTAX_NAME ||
-            strlen(tab + 1) >= RICE_SYNTAX_LINE || syntax_slot(line))
-            continue;
-        if (syntax_count >= RICE_SYNTAX_MAX)
-            break;
-        strcpy(syntax_cache[syntax_count].name, line);
-        strcpy(syntax_cache[syntax_count].syntax, tab + 1);
-        syntax_cache[syntax_count].state = 2;
-        syntax_count++;
+        {
+            char *flags = strchr(tab + 1, '\t');
+
+            if (flags)
+                *flags++ = 0;
+            if (strlen(line) >= RICE_SYNTAX_NAME ||
+                strlen(tab + 1) >= RICE_SYNTAX_LINE || syntax_slot(line))
+                continue;
+            if (syntax_count >= RICE_SYNTAX_MAX)
+                break;
+            strcpy(syntax_cache[syntax_count].name, line);
+            strcpy(syntax_cache[syntax_count].syntax, tab + 1);
+            syntax_cache[syntax_count].flags[0] = 0;
+            if (flags && strlen(flags) < RICE_SYNTAX_LINE)
+                strcpy(syntax_cache[syntax_count].flags, flags);
+            syntax_cache[syntax_count].state = 2;
+            syntax_count++;
+        }
     }
     fclose(file);
 }
@@ -2803,6 +2920,57 @@ static void syntax_clean(const char *text, size_t len, char *out, size_t cap)
         out[used++] = (char)c;
     }
     out[used] = 0;
+}
+
+/* Options mentioned in help output, appended to `out` as space separated
+ * tokens (-x, --long-name): deduplicated and bounded by cap. */
+static void syntax_collect_flags(const char *text, char *out, size_t cap)
+{
+    const char *p = text;
+    size_t used = strlen(out);
+
+    while (*p && used + 1 < cap) {
+        const char *start;
+        size_t len;
+        char flag[32];
+        const char *seen;
+        bool dup = false;
+
+        while (*p && *p != '-')
+            p++;
+        if (!*p)
+            break;
+        start = p++;
+        while (*p && (isalnum((unsigned char)*p) || *p == '-'))
+            p++;
+        len = (size_t)(p - start);
+        if (len < 2 || len >= sizeof(flag))
+            continue;
+        memcpy(flag, start, len);
+        flag[len] = 0;
+        if (!isalpha((unsigned char)flag[1]))
+            continue;
+        for (seen = strstr(out, flag); seen; seen = strstr(seen + len, flag)) {
+            bool head = seen == out || seen[-1] == ' ';
+            bool tail = seen[len] == ' ' || seen[len] == 0;
+
+            if (head && tail) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup)
+            continue;
+        if (used) {
+            out[used++] = ' ';
+            out[used] = 0;
+        }
+        if (used + len + 1 > cap)
+            break;
+        memcpy(out + used, flag, len);
+        used += len;
+        out[used] = 0;
+    }
 }
 
 /* The usage line inside help output: an explicit "usage:" line, the line
@@ -3001,10 +3169,11 @@ static size_t syntax_capture(const wchar_t *command_line, UINT codepage,
     }
 }
 
-/* One probe: capture, decode, extract. True when a usage line was found. */
+/* One probe: capture, decode, keep any flags and extract the usage line.
+ * True when a usage line was found. */
 static bool syntax_probe_line(const wchar_t *command_line, const char *name,
                               UINT codepage, DWORD timeout_ms, char *out,
-                              size_t cap)
+                              size_t cap, char *flags, size_t flags_cap)
 {
     char raw[RICE_SYNTAX_CAPTURE];
     size_t len = syntax_capture(command_line, codepage, raw, sizeof(raw),
@@ -3012,6 +3181,7 @@ static bool syntax_probe_line(const wchar_t *command_line, const char *name,
 
     if (len == 0)
         return false;
+    syntax_collect_flags(raw, flags, flags_cap);
     return syntax_extract(raw, name, out, cap);
 }
 
@@ -3030,8 +3200,10 @@ static bool is_ps_word(const char *name)
 
 /* Fills `out` with the usage line for one command, cheapest source first:
  * builtin help for cmd words, Get-Command for PowerShell words, the usual
- * -h/--help//? ladder for everything else. */
-static void syntax_probe(const char *name, char *out, size_t cap)
+ * -h/--help//? ladder for everything else. Options seen in the help land in
+ * `flags`. */
+static void syntax_probe(const char *name, char *out, size_t cap, char *flags,
+                         size_t flags_cap)
 {
     wchar_t wide[RICE_SYNTAX_NAME];
     wchar_t command[2048];
@@ -3041,6 +3213,7 @@ static void syntax_probe(const char *name, char *out, size_t cap)
     size_t base_start = 0;
 
     out[0] = 0;
+    flags[0] = 0;
     wide_from_utf8_buf(name, wide, RICE_ARRAY_LEN(wide));
     if (!wide[0])
         return;
@@ -3061,7 +3234,7 @@ static void syntax_probe(const char *name, char *out, size_t cap)
                    cmd_shell());
         command[RICE_ARRAY_LEN(command) - 1] = 0;
         syntax_probe_line(command, base, GetOEMCP(), RICE_SYNTAX_TIMEOUT, out,
-                          cap);
+                          cap, flags, flags_cap);
         return;
     }
     if (shell && (_stricmp(base, "pwsh") == 0 ||
@@ -3069,7 +3242,7 @@ static void syntax_probe(const char *name, char *out, size_t cap)
         _snwprintf(command, RICE_ARRAY_LEN(command), L"\"%ls\" -?", shell);
         command[RICE_ARRAY_LEN(command) - 1] = 0;
         syntax_probe_line(command, base, CP_UTF8, RICE_SYNTAX_PWSH_TIMEOUT,
-                          out, cap);
+                          out, cap, flags, flags_cap);
         return;
     }
 
@@ -3081,13 +3254,13 @@ static void syntax_probe(const char *name, char *out, size_t cap)
                    cmd_shell(), wide);
         command[RICE_ARRAY_LEN(command) - 1] = 0;
         if (syntax_probe_line(command, base, GetOEMCP(), RICE_SYNTAX_TIMEOUT,
-                              out, cap))
+                              out, cap, flags, flags_cap))
             return;
         _snwprintf(command, RICE_ARRAY_LEN(command),
                    L"\"%ls\" /d /c help %ls", cmd_shell(), wide);
         command[RICE_ARRAY_LEN(command) - 1] = 0;
         syntax_probe_line(command, base, GetOEMCP(), RICE_SYNTAX_TIMEOUT, out,
-                          cap);
+                          cap, flags, flags_cap);
         return;
     }
 
@@ -3114,7 +3287,8 @@ static void syntax_probe(const char *name, char *out, size_t cap)
                 append_quoted(command + used, script);
             }
             if (syntax_probe_line(command, base, CP_UTF8,
-                                  RICE_SYNTAX_PWSH_TIMEOUT, out, cap))
+                                  RICE_SYNTAX_PWSH_TIMEOUT, out, cap, flags,
+                                  flags_cap))
                 return;
         }
         return;
@@ -3129,7 +3303,8 @@ static void syntax_probe(const char *name, char *out, size_t cap)
                        ladder[k]);
             command[RICE_ARRAY_LEN(command) - 1] = 0;
             if (syntax_probe_line(command, base, GetOEMCP(),
-                                  RICE_SYNTAX_TIMEOUT, out, cap))
+                                  RICE_SYNTAX_TIMEOUT, out, cap, flags,
+                                  flags_cap))
                 return;
         }
     }
@@ -3143,6 +3318,7 @@ static DWORD WINAPI syntax_thread_main(LPVOID param)
         for (;;) {
             char name[RICE_SYNTAX_NAME];
             char syntax[RICE_SYNTAX_LINE];
+            char flags[RICE_SYNTAX_LINE];
             syntax_entry *entry;
 
             if (syntax_stop)
@@ -3157,17 +3333,19 @@ static DWORD WINAPI syntax_thread_main(LPVOID param)
             syntax_queue_count--;
             LeaveCriticalSection(&syntax_lock);
 
-            syntax_probe(name, syntax, sizeof(syntax));
+            syntax_probe(name, syntax, sizeof(syntax), flags, sizeof(flags));
 
             EnterCriticalSection(&syntax_lock);
             entry = syntax_slot(name);
             if (entry) {
                 memcpy(entry->syntax, syntax, sizeof(entry->syntax));
                 entry->syntax[sizeof(entry->syntax) - 1] = 0;
+                memcpy(entry->flags, flags, sizeof(entry->flags));
+                entry->flags[sizeof(entry->flags) - 1] = 0;
                 entry->state = 2;
             }
             LeaveCriticalSection(&syntax_lock);
-            syntax_save_entry(name, syntax);
+            syntax_save_entry(name, syntax, flags);
         }
     }
 }
@@ -3268,26 +3446,11 @@ static void syntax_seed(void)
  * builtins and names with shell metacharacters are skipped. */
 static void syntax_note(const char *line, size_t len)
 {
-    size_t start = 0;
-    size_t end;
     char name[RICE_SYNTAX_NAME];
     size_t i;
 
-    while (start < len && (line[start] == ' ' || line[start] == '\t'))
-        start++;
-    end = start;
-    while (end < len && line[end] != ' ' && line[end] != '\t')
-        end++;
-    if (end == start || end - start >= sizeof(name))
+    if (command_word(line, len, name, sizeof(name)) == 0)
         return;
-    memcpy(name, line + start, end - start);
-    name[end - start] = 0;
-
-    if (_stricmp(name, "cmd:") == 0 || _stricmp(name, "pwsh:") == 0 ||
-        _stricmp(name, "ps:") == 0 || _stricmp(name, "tty:") == 0) {
-        syntax_note(line + end, len - end);
-        return;
-    }
     if (_stricmp(name, "exit") == 0 || _stricmp(name, "quit") == 0)
         return;
     for (i = 0; name[i]; i++) {
@@ -3310,7 +3473,7 @@ static void editor_update_syntax(line_editor *ed)
     size_t len;
 
     ed->syntax_len = 0;
-    if (ed->cols < 4)
+    if (!router_cfg()->syntax || ed->cols < 4)
         return;
     while (start < ed->len && (ed->buf[start] == ' ' || ed->buf[start] == '\t'))
         start++;
@@ -3368,8 +3531,25 @@ static bool is_directory(const wchar_t *path)
            (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
-/* Directories first, then files, each by name. Insertion sort: the list is
- * short and the entries keep their parallel is_dir flags. */
+/* Directories and files under the base directory come from the completion
+ * index below; declared here because the menu is filled before they are
+ * defined. */
+static size_t path_command_matches(path_match **matches, size_t count,
+                                  size_t *cap, const wchar_t *leaf,
+                                  size_t leaf_len);
+static void rank_matches(path_match *matches, size_t count,
+                         const wchar_t *pattern, size_t len);
+
+/* Group of a list entry: commands first, then directories, then files. */
+static int menu_kind(const dir_menu *menu, int index)
+{
+    if (menu->is_cmd[index])
+        return 0;
+    return menu->is_dir[index] ? 1 : 2;
+}
+
+/* Commands by rank, everything else by name. Insertion sort: the list is
+ * short and the parallel arrays move together. */
 static void menu_sort(dir_menu *menu)
 {
     int i;
@@ -3377,43 +3557,48 @@ static void menu_sort(dir_menu *menu)
     for (i = 1; i < menu->count; i++) {
         wchar_t name[RICE_MENU_NAME];
         bool is_dir = menu->is_dir[i];
+        bool is_cmd = menu->is_cmd[i];
+        unsigned rank = menu->rank[i];
+        int kind = menu_kind(menu, i);
         int j = i - 1;
 
         wcscpy(name, menu->names[i]);
-        while (j >= 0 && ((!menu->is_dir[j] && is_dir) ||
-                          (menu->is_dir[j] == is_dir &&
-                           _wcsicmp(menu->names[j], name) > 0))) {
+        while (j >= 0) {
+            int other = menu_kind(menu, j);
+            bool before;
+
+            if (kind != other)
+                before = kind < other;
+            else if (kind == 0 && rank != menu->rank[j])
+                before = rank > menu->rank[j];
+            else
+                before = _wcsicmp(menu->names[j], name) > 0;
+            if (!before)
+                break;
             wcscpy(menu->names[j + 1], menu->names[j]);
             menu->is_dir[j + 1] = menu->is_dir[j];
+            menu->is_cmd[j + 1] = menu->is_cmd[j];
+            menu->rank[j + 1] = menu->rank[j];
             j--;
         }
         wcscpy(menu->names[j + 1], name);
         menu->is_dir[j + 1] = is_dir;
+        menu->is_cmd[j + 1] = is_cmd;
+        menu->rank[j + 1] = rank;
     }
 }
 
-/* Pure matching, no input or rendering: one level of entries under the
- * input's base directory, filtered by its name prefix and never recursive.
- * Empty input or a base that is not a directory lists nothing. */
-static void dir_menu_update(dir_menu *menu, const wchar_t *input)
+/* One level of entries under the input's base directory, filtered by its
+ * name prefix and never recursive. */
+static void menu_add_paths(dir_menu *menu, const wchar_t *text)
 {
-    wchar_t text[1024];
     wchar_t pattern[1024];
-    size_t len, split, i;
+    size_t len = wcslen(text);
+    size_t split = 0;
+    size_t i;
     WIN32_FIND_DATAW data;
     HANDLE find;
 
-    menu->count = 0;
-    menu->selected = 0;
-    menu->top = 0;
-    menu->open = false;
-    menu->moved = false;
-    menu->base[0] = 0;
-    if (input[0] == 0 || !expand_input(input, text, RICE_ARRAY_LEN(text)))
-        return;
-
-    len = wcslen(text);
-    split = 0;
     for (i = 0; i < len; i++)
         if (text[i] == L'\\')
             split = i + 1;
@@ -3458,9 +3643,58 @@ static void dir_menu_update(dir_menu *menu, const wchar_t *input)
         wcscpy(menu->names[menu->count], data.cFileName);
         menu->is_dir[menu->count] =
             (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        menu->is_cmd[menu->count] = false;
+        menu->rank[menu->count] = 0;
         menu->count++;
     } while (FindNextFileW(find, &data));
     FindClose(find);
+}
+
+/* PATH commands matching the token, ranked by usage. Only for a plain first
+ * word: with a separator the token is a path. */
+static void menu_add_commands(dir_menu *menu, const wchar_t *token)
+{
+    path_match *matches = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+    size_t i;
+
+    if (wcschr(token, L'\\') || wcschr(token, L'/'))
+        return;
+    count = path_command_matches(&matches, count, &cap, token, wcslen(token));
+    rank_matches(matches, count, token, wcslen(token));
+    for (i = 0; i < count && menu->count < RICE_MENU_MAX; i++) {
+        if (wcslen(matches[i].name) >= RICE_MENU_NAME)
+            continue;
+        wcscpy(menu->names[menu->count], matches[i].name);
+        menu->is_dir[menu->count] = false;
+        menu->is_cmd[menu->count] = true;
+        menu->rank[menu->count] = (unsigned)(count - i);
+        menu->count++;
+    }
+    for (i = 0; i < count; i++)
+        free(matches[i].name);
+    free(matches);
+}
+
+/* Pure matching, no input or rendering: the first token lists matching
+ * commands and the entries under its base directory. Empty input lists
+ * nothing. */
+static void dir_menu_update(dir_menu *menu, const wchar_t *input)
+{
+    wchar_t text[1024];
+
+    menu->count = 0;
+    menu->selected = 0;
+    menu->top = 0;
+    menu->open = false;
+    menu->moved = false;
+    menu->base[0] = 0;
+    if (input[0] == 0)
+        return;
+    if (expand_input(input, text, RICE_ARRAY_LEN(text)))
+        menu_add_paths(menu, text);
+    menu_add_commands(menu, input);
     menu_sort(menu);
     menu->open = menu->count > 0;
 }
@@ -3519,7 +3753,8 @@ static int editor_menu_row(line_editor *ed, int index)
         sink_printf(ed->out, "\x1b[7m  %s%s \x1b[0m\x1b[K", utf8,
                     ed->menu.is_dir[index] ? L"\\" : L"");
     else
-        sink_printf(ed->out, "\x1b[90m  %s%s \x1b[0m\x1b[K", utf8,
+        sink_printf(ed->out, "\x1b[%sm  %s%s \x1b[0m\x1b[K",
+                    router_cfg()->color_menu, utf8,
                     ed->menu.is_dir[index] ? L"\\" : L"");
     return width;
 }
@@ -3543,8 +3778,8 @@ static int editor_draw_menu(line_editor *ed, int below)
     }
     if (visible > ed->menu.count)
         visible = ed->menu.count;
-    if (visible > RICE_MENU_VISIBLE)
-        visible = RICE_MENU_VISIBLE;
+    if (visible > router_cfg()->menu_rows)
+        visible = router_cfg()->menu_rows;
     if (visible < 1)
         visible = 1;
     if (ed->menu.selected < ed->menu.top)
@@ -3660,13 +3895,15 @@ static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
             sink_printf(ed->out, "\x1b[%dA", old_row);
         sink_write(ed->out, "\r");
     }
-    sink_printf(ed->out, "\x1b[36m%s\x1b[0m", prompt);
+    sink_printf(ed->out, "\x1b[%sm%s\x1b[0m", router_cfg()->color_prompt,
+                prompt);
     sink_raw(ed->out, ed->buf, ed->len);
     /* Ghost text after the line. It is only shown when it fits on this row,
      * so the cursor math below (which ignores it) stays correct. */
     if (ed->suggestion_len) {
-        /* Gray (SGR 90), not dim: conhost renders SGR 2 as normal text. */
-        sink_write(ed->out, "\x1b[90m");
+        /* Gray (SGR 90) by default, not dim: conhost renders SGR 2 as
+         * normal text. */
+        sink_printf(ed->out, "\x1b[%sm", router_cfg()->color_suggestion);
         sink_raw(ed->out, ed->suggestion, ed->suggestion_len);
         sink_write(ed->out, "\x1b[0m");
     }
@@ -3683,7 +3920,8 @@ static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
          * list rows are repainted in place and must stay the last thing
          * drawn. Only one row is used, and only when one is free. */
         if (!ed->menu.open && ed->syntax_len && below - extra >= 1) {
-            sink_write(ed->out, "\r\n\x1b[90m");
+            sink_write(ed->out, "\r\n");
+            sink_printf(ed->out, "\x1b[%sm", router_cfg()->color_hint);
             sink_raw(ed->out, ed->syntax, ed->syntax_len);
             sink_write(ed->out, "\x1b[0m");
             footer = 1;
@@ -3972,9 +4210,60 @@ static bool match_add(path_match **matches, size_t *count, size_t *cap,
     memcpy(copy, name, len * sizeof(*copy));
     (*matches)[*count].name = copy;
     (*matches)[*count].is_dir = is_dir;
+    (*matches)[*count].fuzzy = 0;
     (*matches)[*count].score = 0;
     (*count)++;
     return true;
+}
+
+/* Match quality of `name` against `pattern`: a subsequence match where
+ * consecutive runs and word starts score highest. 0 when the pattern does
+ * not appear in the name in order. */
+static int fuzzy_score(const wchar_t *name, const wchar_t *pattern, size_t len)
+{
+    int score = 0;
+    size_t i = 0;
+    size_t k;
+    size_t last = (size_t)-1;
+
+    if (len == 0)
+        return 0x1000;
+    for (k = 0; k < len; k++) {
+        wchar_t want = towlower(pattern[k]);
+        bool found = false;
+
+        for (; name[i]; i++) {
+            if (towlower(name[i]) != want)
+                continue;
+            score += (last != (size_t)-1 && i == last + 1) ? 8 : 2;
+            if (i == 0 || name[i - 1] == L'-' || name[i - 1] == L'_' ||
+                name[i - 1] == L'.' || name[i - 1] == L'\\' ||
+                name[i - 1] == L'/')
+                score += 6;
+            last = i;
+            i++;
+            found = true;
+            break;
+        }
+        if (!found)
+            return 0;
+    }
+    score -= (int)(last + 1 - len); /* gaps and trailing length */
+    return score > 0 ? score : 1;
+}
+
+/* Rank class of a candidate: exact name, prefix, then fuzzy match. */
+static int fuzzy_rank(const wchar_t *name, const wchar_t *pattern, size_t len)
+{
+    int score = fuzzy_score(name, pattern, len);
+
+    if (score == 0)
+        return 0;
+    if (_wcsicmp(name, pattern) == 0)
+        return 0x3000 + score;
+    if (_wcsnicmp(name, pattern, len) == 0)
+        return 0x2000 + score;
+    return score;
 }
 
 /* ---------------------------------------------------------------- */
@@ -4087,6 +4376,37 @@ static size_t trie_collect(path_match **matches, size_t count, size_t *cap,
     return count;
 }
 
+/* Appends every indexed name that fuzzy-matches `pattern` and is not in the
+ * list yet. */
+static size_t trie_collect_fuzzy(path_match **matches, size_t count,
+                                size_t *cap, int node, const wchar_t *pattern,
+                                size_t len)
+{
+    int child;
+
+    if (trie[node].terminal && trie[node].word >= 0) {
+        wchar_t wide[256];
+        size_t i;
+        bool seen = false;
+
+        wide_from_utf8_buf(trie_words[trie[node].word], wide,
+                           RICE_ARRAY_LEN(wide));
+        if (wide[0]) {
+            for (i = 0; i < count; i++)
+                if (_wcsicmp((*matches)[i].name, wide) == 0) {
+                    seen = true;
+                    break;
+                }
+            if (!seen && fuzzy_score(wide, pattern, len) > 0)
+                match_add(matches, &count, cap, wide, false);
+        }
+    }
+    for (child = trie[node].first_child; child >= 0;
+         child = trie[child].next_sibling)
+        count = trie_collect_fuzzy(matches, count, cap, child, pattern, len);
+    return count;
+}
+
 /* Indexes PATH once per process: executables, extension dropped (cmd
  * resolves clang.exe for clang), each name once. */
 static void command_index_build(void)
@@ -4158,15 +4478,23 @@ static size_t path_command_matches(path_match **matches, size_t count,
                                   size_t leaf_len)
 {
     char prefix[RICE_ROUTER_HISTORY_LINE];
+    wchar_t pattern[RICE_SYNTAX_NAME];
     int node;
 
     command_index_build();
     if (!utf8_from_wide_range(leaf, leaf_len, prefix, sizeof(prefix)))
         return count;
     node = trie_walk(prefix);
-    if (node < 0)
-        return count;
-    return trie_collect(matches, count, cap, node);
+    if (node >= 0)
+        count = trie_collect(matches, count, cap, node);
+    /* Fuzzy matches come after the prefix ones: the ranking sorts them. */
+    if (router_cfg()->fuzzy && leaf_len >= 2 &&
+        leaf_len < RICE_ARRAY_LEN(pattern)) {
+        memcpy(pattern, leaf, leaf_len * sizeof(*pattern));
+        pattern[leaf_len] = 0;
+        count = trie_collect_fuzzy(matches, count, cap, 0, pattern, leaf_len);
+    }
+    return count;
 }
 
 /* ---------------------------------------------------------------- */
@@ -4264,16 +4592,11 @@ static void usage_load(void)
 /* Counts the command word of an executed line. */
 static void usage_record(const char *line, size_t len)
 {
-    size_t word = 0;
     char name[64];
     usage_entry *entry;
 
-    while (word < len && line[word] != ' ' && line[word] != '\t')
-        word++;
-    if (word == 0 || word >= sizeof(name))
+    if (command_word(line, len, name, sizeof(name)) == 0)
         return;
-    memcpy(name, line, word);
-    name[word] = 0;
     entry = usage_find(name);
     if (!entry) {
         if (usage_count == RICE_USAGE_MAX) {
@@ -4290,18 +4613,166 @@ static void usage_record(const char *line, size_t len)
     usage_save();
 }
 
-static size_t rank_prefix_len;
+/* ---------------------------------------------------------------- */
+/* command transitions                                              */
+/* ---------------------------------------------------------------- */
 
-/* Exact name first, then how often and how recently a command was used. */
+/* What usually follows a command, learned from what is actually run:
+ *   <count> <sequence> <from> <to>
+ * one pair per line in config\transitions. Powers the ghost suggestion on
+ * an empty line. Same fixed array + file shape as the usage counters. */
+
+#define RICE_TRANSITION_MAX 128
+
+typedef struct {
+    char from[RICE_SYNTAX_NAME];
+    char to[RICE_SYNTAX_NAME];
+    unsigned count;
+    unsigned seq;
+} transition_entry;
+
+static transition_entry transitions[RICE_TRANSITION_MAX];
+static size_t transition_count;
+static unsigned transition_seq;
+static bool transitions_loaded;
+static char last_command[RICE_SYNTAX_NAME];
+
+static bool transitions_file_path(wchar_t *out, size_t cap)
+{
+    wchar_t dir[1024];
+
+    if (!config_dir_path(dir, RICE_ARRAY_LEN(dir)))
+        return false;
+    _snwprintf(out, cap, L"%s\\transitions", dir);
+    out[cap - 1] = 0;
+    return true;
+}
+
+static void transitions_save(void)
+{
+    wchar_t dir[1024];
+    wchar_t path[1024];
+    FILE *file;
+    size_t i;
+
+    if (!config_dir_path(dir, RICE_ARRAY_LEN(dir)) ||
+        !transitions_file_path(path, RICE_ARRAY_LEN(path)))
+        return;
+    SHCreateDirectoryExW(NULL, dir, NULL);
+    file = _wfopen(path, L"wb");
+    if (!file)
+        return;
+    for (i = 0; i < transition_count; i++)
+        fprintf(file, "%u %u %s %s\n", transitions[i].count,
+                transitions[i].seq, transitions[i].from, transitions[i].to);
+    fclose(file);
+}
+
+static void transitions_load(void)
+{
+    wchar_t path[1024];
+    FILE *file;
+    char line[256];
+
+    if (transitions_loaded)
+        return;
+    transitions_loaded = true;
+    if (!transitions_file_path(path, RICE_ARRAY_LEN(path)))
+        return;
+    file = _wfopen(path, L"rb");
+    if (!file)
+        return;
+    while (fgets(line, sizeof(line), file)) {
+        unsigned count, seq;
+        char from[RICE_SYNTAX_NAME];
+        char to[RICE_SYNTAX_NAME];
+
+        if (sscanf(line, "%u %u %63s %63s", &count, &seq, from, to) != 4)
+            continue;
+        if (transition_count < RICE_TRANSITION_MAX) {
+            transition_entry *entry = &transitions[transition_count++];
+
+            strcpy(entry->from, from);
+            strcpy(entry->to, to);
+            entry->count = count;
+            entry->seq = seq;
+            if (seq > transition_seq)
+                transition_seq = seq;
+        }
+    }
+    fclose(file);
+}
+
+/* Remembers that `line`'s command followed the previous one. */
+static void transitions_record(const char *line, size_t len)
+{
+    char word[RICE_SYNTAX_NAME];
+    transition_entry *entry = NULL;
+    size_t i;
+
+    if (!router_cfg()->transitions)
+        return;
+    if (command_word(line, len, word, sizeof(word)) == 0)
+        return;
+    if (last_command[0] == 0 || _stricmp(last_command, word) == 0) {
+        strcpy(last_command, word);
+        return;
+    }
+    for (i = 0; i < transition_count; i++) {
+        if (_stricmp(transitions[i].from, last_command) == 0 &&
+            _stricmp(transitions[i].to, word) == 0) {
+            entry = &transitions[i];
+            break;
+        }
+    }
+    if (!entry) {
+        if (transition_count == RICE_TRANSITION_MAX) {
+            memmove(&transitions[0], &transitions[1],
+                    (RICE_TRANSITION_MAX - 1) * sizeof(*transitions));
+            transition_count--;
+        }
+        entry = &transitions[transition_count++];
+        strcpy(entry->from, last_command);
+        strcpy(entry->to, word);
+        entry->count = 0;
+        entry->seq = 0;
+    }
+    entry->count++;
+    entry->seq = ++transition_seq;
+    transitions_save();
+    strcpy(last_command, word);
+}
+
+/* Most likely successor of the last command, by count then recency. */
+static bool transitions_next(char *out, size_t cap)
+{
+    const transition_entry *best = NULL;
+    size_t i;
+
+    if (last_command[0] == 0 || cap == 0)
+        return false;
+    for (i = 0; i < transition_count; i++) {
+        if (_stricmp(transitions[i].from, last_command) != 0)
+            continue;
+        if (!best || transitions[i].count > best->count ||
+            (transitions[i].count == best->count &&
+             transitions[i].seq > best->seq))
+            best = &transitions[i];
+    }
+    if (!best)
+        return false;
+    strncpy(out, best->to, cap - 1);
+    out[cap - 1] = 0;
+    return true;
+}
+
+/* How often and how recently a command was used. */
 static unsigned long long match_score(const wchar_t *name)
 {
     unsigned long long score = 0;
-    size_t len = wcslen(name);
     char utf8[64];
 
-    if (len == rank_prefix_len)
-        score += 1ULL << 62;
-    if (utf8_from_wide_range(name, len, utf8, sizeof(utf8))) {
+    if (utf8_from_wide_range(name, wcslen(name), utf8, sizeof(utf8))) {
         const usage_entry *entry = usage_find(utf8);
 
         if (entry)
@@ -4315,18 +4786,24 @@ static int ranked_cmp(const void *a, const void *b)
     const path_match *ma = a;
     const path_match *mb = b;
 
+    if (ma->fuzzy != mb->fuzzy)
+        return ma->fuzzy < mb->fuzzy ? 1 : -1;
     if (ma->score != mb->score)
         return ma->score < mb->score ? 1 : -1;
     return _wcsicmp(ma->name, mb->name);
 }
 
-static void rank_matches(path_match *matches, size_t count, size_t prefix_len)
+/* Fills match quality and usage weight, then sorts best first: exact name,
+ * prefix, then fuzzy quality, all broken by how much the command is used. */
+static void rank_matches(path_match *matches, size_t count,
+                         const wchar_t *pattern, size_t len)
 {
     size_t i;
 
-    rank_prefix_len = prefix_len;
-    for (i = 0; i < count; i++)
+    for (i = 0; i < count; i++) {
+        matches[i].fuzzy = fuzzy_rank(matches[i].name, pattern, len);
         matches[i].score = match_score(matches[i].name);
+    }
     qsort(matches, count, sizeof(*matches), ranked_cmp);
 }
 
@@ -4364,7 +4841,7 @@ static bool is_known_command(const char *token, size_t len)
         token_matches(token, len, "sl") ||
         token_matches(token, len, "set-location") ||
         token_matches(token, len, "set") || token_matches(token, len, "cls") ||
-        token_matches(token, len, "clear") ||
+        token_matches(token, len, "clear") || token_matches(token, len, "help") ||
         token_matches(token, len, "exit") || token_matches(token, len, "quit"))
         return true;
     command_index_build();
@@ -4388,6 +4865,17 @@ static bool editor_menu_accept(line_editor *ed)
         return false;
     if (memchr(ed->buf, ' ', ed->cursor) || memchr(ed->buf, '\t', ed->cursor))
         return false;
+    /* A highlighted command is put on the line and run. */
+    if (ed->menu.open && ed->menu.moved && ed->menu.count > 0 &&
+        ed->menu.is_cmd[ed->menu.selected]) {
+        char utf8[RICE_MENU_NAME * 4];
+
+        utf8_from_wide_buf(ed->menu.names[ed->menu.selected], utf8,
+                           sizeof(utf8));
+        editor_replace(ed, 0, ed->len, utf8, strlen(utf8));
+        ed->menu.open = false;
+        return false;
+    }
     if (is_known_command(ed->buf, ed->len))
         return false;
     wide_from_utf8_buf(ed->buf, input, RICE_ARRAY_LEN(input));
@@ -4411,8 +4899,8 @@ static bool editor_menu_accept(line_editor *ed)
     return true;
 }
 
-/* Tab with the list open: insert the selected directory, with a trailing
- * separator so the next Tab descends into it. */
+/* Tab with the list open: insert the selected entry, with a trailing
+ * separator for a directory so the next Tab descends into it. */
 static void editor_menu_complete(line_editor *ed, const char *prompt)
 {
     wchar_t target[1024];
@@ -4428,7 +4916,7 @@ static void editor_menu_complete(line_editor *ed, const char *prompt)
             has_separator = true;
     /* Without a separator the base is just the working directory: insert the
      * bare name rather than prefixing ".\". */
-    if (has_separator)
+    if (has_separator && !ed->menu.is_cmd[ed->menu.selected])
         menu_target(&ed->menu, ed->menu.selected, target,
                     RICE_ARRAY_LEN(target) - 1);
     else
@@ -4449,6 +4937,86 @@ static void editor_menu_complete(line_editor *ed, const char *prompt)
     }
     ed->menu.open = false;
     editor_redraw(ed, prompt, false);
+}
+
+/* Cached options of the line's command that extend `token`. */
+static size_t flag_matches(path_match **matches, size_t count, size_t *cap,
+                           const char *line, size_t start, const char *token)
+{
+    char name[RICE_SYNTAX_NAME];
+    char flags[RICE_SYNTAX_LINE];
+    const char *at;
+    size_t word = 0;
+    size_t token_len = strlen(token);
+
+    if (token[0] != '-')
+        return count;
+    while (word < start && line[word] != ' ' && line[word] != '\t')
+        word++;
+    if (word == 0 || word >= sizeof(name))
+        return count;
+    memcpy(name, line, word);
+    name[word] = 0;
+    if (syntax_lookup_flags(name, flags, sizeof(flags)) == 0)
+        return count;
+    at = flags;
+    while (*at) {
+        const char *end = strchr(at, ' ');
+        size_t len = end ? (size_t)(end - at) : strlen(at);
+
+        if (len > token_len && _strnicmp(at, token, token_len) == 0) {
+            wchar_t *wide = utf8_range_to_wide(at, len);
+
+            if (wide) {
+                match_add(matches, &count, cap, wide, false);
+                free(wide);
+            }
+        }
+        at += len;
+        while (*at == ' ')
+            at++;
+    }
+    return count;
+}
+
+/* Words that followed the same text in history, newest first: `git ch`
+ * offers `checkout` once `git checkout ...` has run. */
+static size_t history_token_matches(path_match **matches, size_t count,
+                                    size_t *cap, const char *line,
+                                    size_t start, const char *token)
+{
+    size_t token_len = strlen(token);
+    size_t i;
+
+    for (i = router_history_count; i > 0; i--) {
+        const char *entry = router_history[i - 1];
+        const char *word;
+        size_t len = 0;
+        wchar_t *wide;
+        size_t m;
+        bool seen = false;
+
+        if (strlen(entry) < start || _strnicmp(entry, line, start) != 0)
+            continue;
+        word = entry + start;
+        while (word[len] && word[len] != ' ' && word[len] != '\t')
+            len++;
+        if (len == 0 || len < token_len ||
+            _strnicmp(word, token, token_len) != 0)
+            continue;
+        wide = utf8_range_to_wide(word, len);
+        if (!wide)
+            continue;
+        for (m = 0; m < count; m++)
+            if (_wcsicmp((*matches)[m].name, wide) == 0) {
+                seen = true;
+                break;
+            }
+        if (!seen)
+            match_add(matches, &count, cap, wide, false);
+        free(wide);
+    }
+    return count;
 }
 
 static void editor_complete(line_editor *ed, const char *prompt)
@@ -4518,6 +5086,22 @@ static void editor_complete(line_editor *ed, const char *prompt)
     if (start == 0 && sep_idx == (size_t)-1)
         count = path_command_matches(&matches, count, &cap, leaf, leaf_len);
 
+    /* Past the command word: cached options of the command and words that
+     * followed the same text before. */
+    if (start > 0) {
+        char token_utf8[RICE_MENU_NAME];
+        size_t token_bytes = ed->cursor - start;
+
+        if (token_bytes >= sizeof(token_utf8))
+            token_bytes = sizeof(token_utf8) - 1;
+        memcpy(token_utf8, ed->buf + start, token_bytes);
+        token_utf8[token_bytes] = 0;
+        count = flag_matches(&matches, count, &cap, ed->buf, start,
+                             token_utf8);
+        count = history_token_matches(&matches, count, &cap, ed->buf, start,
+                                      token_utf8);
+    }
+
     if (count == 0) {
         free(token);
         free(matches);
@@ -4554,7 +5138,7 @@ static void editor_complete(line_editor *ed, const char *prompt)
         return;
     }
 
-    rank_matches(matches, count, leaf_len);
+    rank_matches(matches, count, leaf, leaf_len);
     {
         size_t lcp = wcslen(matches[0].name);
         size_t m;
@@ -5057,6 +5641,16 @@ static int read_line(sink *out, rice_console *console, const char *prompt,
     ed.hist_index = router_history_count;
     buf[0] = 0;
 
+    /* The empty-line suggestion (what usually follows the last command)
+     * has no keystroke to trigger a redraw: paint it now, after the prompt
+     * the caller already printed. The cursor stays where it was. */
+    editor_update_suggestion(&ed);
+    if (ed.suggestion_len) {
+        sink_printf(out, "\x1b[%sm", router_cfg()->color_suggestion);
+        sink_raw(out, ed.suggestion, ed.suggestion_len);
+        sink_write(out, "\x1b[0m");
+    }
+
     for (;;) {
         char chunk[512];
         /* A lone Esc is indistinguishable from the start of an escape
@@ -5092,7 +5686,8 @@ static int read_line(sink *out, rice_console *console, const char *prompt,
                  * shells: keep processing the rest of the chunk. */
                 editor_cancel_display(&ed);
                 editor_restart(&ed);
-                sink_printf(out, "\x1b[36m%s\x1b[0m", prompt);
+                sink_printf(out, "\x1b[%sm%s\x1b[0m", router_cfg()->color_prompt,
+                            prompt);
                 continue;
             }
             if (action == EDIT_NAVIGATE) {
@@ -5166,12 +5761,64 @@ static void print_prompt(sink *out, char *text, size_t cap)
 {
     if (!rice_router_prompt_text(text, cap))
         strcpy(text, "> ");
-    sink_printf(out, "\x1b[36m%s\x1b[0m", text);
+    sink_printf(out, "\x1b[%sm%s\x1b[0m", router_cfg()->color_prompt, text);
 }
 
 /* ------------------------------------------------------------------ */
 /* dispatch                                                           */
 /* ------------------------------------------------------------------ */
+
+/* `help`: what the syntax cache knows. No argument lists every cached
+ * command; a command shows its usage line and options; any other text
+ * searches names, usage lines and options. */
+static void print_help(sink *out, const char *argument)
+{
+    const char *text = skip_space(argument);
+    size_t word = token_length(text);
+    char name[RICE_SYNTAX_NAME];
+    size_t i;
+    bool found = false;
+
+    if (word >= sizeof(name))
+        word = sizeof(name) - 1;
+    memcpy(name, text, word);
+    name[word] = 0;
+
+    EnterCriticalSection(&syntax_lock);
+    for (i = 0; i < syntax_count; i++) {
+        const syntax_entry *entry = &syntax_cache[i];
+        bool match;
+
+        if (entry->state != 2)
+            continue;
+        if (word == 0)
+            match = entry->syntax[0] != 0;
+        else if (_stricmp(entry->name, name) == 0)
+            match = true;
+        else
+            match = strstr(entry->name, text) != NULL ||
+                    strstr(entry->syntax, text) != NULL ||
+                    strstr(entry->flags, text) != NULL;
+        if (!match)
+            continue;
+        found = true;
+        if (word == 0) {
+            sink_printf(out, "%-18s %s\r\n", entry->name, entry->syntax);
+        } else {
+            sink_printf(out, "%s\r\n", entry->name);
+            if (entry->syntax[0])
+                sink_printf(out, "  %s\r\n", entry->syntax);
+            if (entry->flags[0])
+                sink_printf(out, "  options: %s\r\n", entry->flags);
+        }
+    }
+    LeaveCriticalSection(&syntax_lock);
+    if (!found && word)
+        sink_printf(out, "rice: help: nothing cached for \"%s\" - run it once\r\n",
+                    name);
+    else if (!found)
+        sink_printf(out, "rice: help: nothing cached yet\r\n");
+}
 
 static int dispatch(sink *out, const char *line)
 {
@@ -5188,6 +5835,10 @@ static int dispatch(sink *out, const char *line)
         return RICE_ROUTER_EXIT;
     if (_stricmp(text, "cls") == 0 || _stricmp(text, "clear") == 0) {
         sink_write(out, "\x1b[2J\x1b[3J\x1b[H");
+        return 0;
+    }
+    if (token_matches(text, word, "help")) {
+        print_help(out, text + word);
         return 0;
     }
     if (token_matches(text, word, "cd") || token_matches(text, word, "chdir") ||
@@ -5399,6 +6050,7 @@ int rice_router_run(rice_console *console, bool banner)
     usage_load();
     syntax_load();
     syntax_seed();
+    transitions_load();
     foreground_lock_init();
     SetConsoleCtrlHandler(router_ctrl_handler, TRUE);
     if (banner)
@@ -5426,9 +6078,12 @@ int rice_router_run(rice_console *console, bool banner)
             bool ok = code == 0;
 
             /* The command exists now: queue its usage probe in the
-             * background so the next line can show the hint. */
-            if (code != RICE_ROUTER_EXIT)
+             * background so the next line can show the hint, and remember
+             * what followed what. */
+            if (code != RICE_ROUTER_EXIT) {
                 syntax_note(line, (size_t)len);
+                transitions_record(line, (size_t)len);
+            }
 
             /* Failed lines stay recallable (Up/Down) but are marked so they
              * are never suggested again. */

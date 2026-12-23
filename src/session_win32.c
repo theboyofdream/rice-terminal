@@ -26,6 +26,7 @@
 #endif
 #define WIN32_LEAN_AND_MEAN
 
+#include "rice/config.h"
 #include "rice/session.h"
 
 #include <windows.h>
@@ -163,19 +164,6 @@ static bool session_root(wchar_t *out, size_t cap)
     if (got == 0 || got >= RICE_ARRAY_LEN(base))
         return false;
     _snwprintf(out, cap, L"%s\\rice\\sessions", base);
-    out[cap - 1] = 0;
-    return true;
-}
-
-static bool config_dir(wchar_t *out, size_t cap)
-{
-    wchar_t base[900];
-    DWORD got = GetEnvironmentVariableW(L"LOCALAPPDATA", base,
-                                        (DWORD)RICE_ARRAY_LEN(base));
-
-    if (got == 0 || got >= RICE_ARRAY_LEN(base))
-        return false;
-    _snwprintf(out, cap, L"%s\\rice\\config", base);
     out[cap - 1] = 0;
     return true;
 }
@@ -1307,99 +1295,16 @@ int rice_session_delete(const char *hint)
 /* config and pruning                                                */
 /* ---------------------------------------------------------------- */
 
-static unsigned long long parse_size(const char *text)
-{
-    char *end = NULL;
-    unsigned long long value = _strtoui64(text, &end, 10);
-    char suffix = 0;
-
-    while (end && (*end == ' ' || *end == '\t'))
-        end++;
-    if (end && *end)
-        suffix = *end;
-    if (suffix == 'k' || suffix == 'K')
-        value *= 1024ULL;
-    else if (suffix == 'm' || suffix == 'M')
-        value *= 1024ULL * 1024ULL;
-    else if (suffix == 'g' || suffix == 'G')
-        value *= 1024ULL * 1024ULL * 1024ULL;
-    return value;
-}
-
-static unsigned long long parse_duration(const char *text)
-{
-    char *end = NULL;
-    unsigned long long value = _strtoui64(text, &end, 10);
-    char suffix = 0;
-
-    if (strcmp(text, "forever") == 0 || value == 0)
-        return 0;
-    while (end && (*end == ' ' || *end == '\t'))
-        end++;
-    if (end && *end)
-        suffix = *end;
-    if (suffix == 'h' || suffix == 'H')
-        return value * 60ULL * 60ULL * 1000ULL;
-    if (suffix == 'm' || suffix == 'M')
-        return value * 60ULL * 1000ULL;
-    if (suffix == 's' || suffix == 'S')
-        return value * 1000ULL;
-    return value * 24ULL * 60ULL * 60ULL * 1000ULL; /* days */
-}
-
 void rice_session_config_load(rice_session_config *config)
 {
-    wchar_t dir[1024];
-    wchar_t path[1200];
-    FILE *file;
-    char line[1024];
-    bool in_session = true;
+    rice_config shared;
 
+    rice_config_load(&shared);
     memset(config, 0, sizeof(*config));
-    config->journal = true;
-    if (!config_dir(dir, RICE_ARRAY_LEN(dir)))
-        return;
-    path_join(path, RICE_ARRAY_LEN(path), dir, L"config.ini");
-    file = _wfopen(path, L"rb");
-    if (!file)
-        return;
-    while (fgets(line, sizeof(line), file)) {
-        char *eq;
-        char *key = line;
-        char *value;
-        size_t len = strlen(line);
-
-        while (len && (line[len - 1] == '\n' || line[len - 1] == '\r'))
-            line[--len] = 0;
-        while (*key == ' ' || *key == '\t')
-            key++;
-        if (*key == '#' || *key == ';' || !*key)
-            continue;
-        if (*key == '[') {
-            in_session = strncmp(key, "[session]", 9) == 0;
-            continue;
-        }
-        if (!in_session)
-            continue;
-        eq = strchr(key, '=');
-        if (!eq)
-            continue;
-        *eq = 0;
-        value = eq + 1;
-        while (*value == ' ' || *value == '\t')
-            value++;
-        if (strcmp(key, "journal") == 0)
-            config->journal = !(strcmp(value, "off") == 0 ||
-                                strcmp(value, "false") == 0 ||
-                                strcmp(value, "0") == 0);
-        else if (strcmp(key, "retention") == 0)
-            config->retention_ms = parse_duration(value);
-        else if (strcmp(key, "max_total") == 0)
-            config->max_total = parse_size(value);
-        else if (strcmp(key, "max_session") == 0)
-            config->max_session = parse_size(value);
-    }
-    fclose(file);
+    config->journal = shared.session_journal;
+    config->retention_ms = shared.session_retention_ms;
+    config->max_total = shared.session_max_total;
+    config->max_session = shared.session_max_session;
 }
 
 typedef struct {

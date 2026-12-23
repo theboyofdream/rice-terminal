@@ -30,7 +30,7 @@ D:\rice-terminal>
 ## Goals
 
 - **Size** — both binaries together under 1 MiB, checked by `make size`
-  (~120 KiB today).
+  (~190 KiB today).
 - **Speed** — direct pipes, no per-command terminal teardown, no copies.
 - **Memory** — fixed buffers; nothing allocated per key or per line.
 - **Customization** — themes, shell paths and rules (next).
@@ -86,14 +86,21 @@ rice --no-session           # run without recording anything
 ```
 
 The router prompt has its own line editor: arrows (Ctrl+Left/Right by word),
-Home/End, Delete, Ctrl+A/E/U/K/W, Ctrl+C to cancel the line, and Tab completes
-file and directory paths relative to the working directory. A unique match is
+Home/End, Delete, Ctrl+A/E/B/F/U/K/W/P/N/T/D/L, Ctrl+C to cancel the line,
+Ctrl+V to paste, and Tab completes file and directory paths relative to the
+working directory plus PATH commands for the first word. A unique match is
 inserted (directories get a trailing `\`), several matches first extend to
-their longest common prefix, and a second Tab with no typing in between lists
-the candidates. Executed lines feed a session history, and the rest of the
-most recent entry that extends the line is shown after the cursor as dim
-ghost text: Right at the end of the line accepts it, Esc dismisses it. `-x`
-keeps the host terminal's own line editing.
+their longest common prefix, and a second Tab with no typing in between
+lists the candidates, ranked by how often you use them. Matching entries of
+a path token are listed under the prompt as you type (Enter navigates, Tab
+completes, Space completes a highlighted entry, Esc closes). Executed lines
+feed a session history, and the rest of the most recent entry that extends
+the line is shown after the cursor as dim ghost text: Right at the end of
+the line accepts it, Esc dismisses it. The usage line of the command word is
+shown dim under the prompt, cached from background help probes. Unbound
+control keys show as `^X` instead of vanishing. `-x` keeps the host
+terminal's own line editing. See [docs/features.md](docs/features.md) for
+the full inventory.
 
 At the prompt, a command with no pipes or redirection runs attached to the
 terminal, so progress bars, colours, pagers and password prompts render as
@@ -167,6 +174,8 @@ Builtins handled by rice itself:
 - `set NAME=VALUE`, `set "NAME=VALUE"`, `set NAME=` — change or remove an
   environment variable for the rest of the session.
 - `cls`, `clear` — clear the screen.
+- `help [word]` — list, show or search the cached command usage lines and
+  options (`cmd: help x` reaches cmd's own help).
 - `exit`, `quit` — leave rice (in the window, close it).
 
 ## Sessions
@@ -269,12 +278,18 @@ include/rice/
   pty.h           pseudo terminal
   console.h       host terminal: modes, UTF-8 output, line input
   router.h        command router and host I/O contract
+  session.h       file-backed session records and their CLI
+  install.h       per-user install and uninstall
   term.h          cell grid + VT parser (renderer-agnostic)
 src/
   main.c          CLI and mode selection
-  router_win32.c  classifier, dispatcher, prompt, cwd tracking, PTY relay
+  router_win32.c  classifier, dispatcher, prompt, cwd tracking, PTY relay,
+                  completion, syntax hints
   pty_win32.c     ConPTY spawn, reader thread, resize
   console_win32.c raw/line modes, VT output, UTF-8 <-> UTF-16, ConPTY adoption
+  session_win32.c session directories, journal, lock, replay, pruning
+  session_cli_win32.c  `rice sessions` commands
+  install_win32.c per-user install, PATH, shortcuts, uninstall entry
   term.c          UTF-8 VT parser, cursor, colours, alt screen
   gui_win32.c     window, GDI renderer, line editor, ConPTY bridge
 Makefile          clang + lld, two binaries, combined 1 MiB size gate
@@ -325,16 +340,19 @@ honest result. Use `Get-ChildItem -Force`, `Get-Process` and
 
 ## Size
 
-| build           | size    |
-|-----------------|---------|
-| `rice.exe`      | ~49 KiB |
-| `rice-gui.exe`  | ~70 KiB |
-| both (`-Os -flto -s`) | ~120 KiB |
+| build           | size     |
+|-----------------|----------|
+| `rice.exe`      | ~111 KiB |
+| `rice-gui.exe`  | ~75 KiB  |
+| both (`-Os -flto -s`) | ~186 KiB |
 
 ## Roadmap
 
-1. Config file: shell paths, routing rules, theme, zoom level.
-2. POSIX backend behind the same `pty`/`console` interfaces.
+1. POSIX backend behind the same `pty`/`console` interfaces.
+
+Settings (prompt toggles, theme colours, shell paths, routing words, GUI
+zoom, session limits) live in `config.ini` under
+`%LOCALAPPDATA%\rice\config`; see [docs/features.md](docs/features.md).
 
 ## License
 

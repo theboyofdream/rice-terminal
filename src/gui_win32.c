@@ -11,6 +11,7 @@
 #endif
 #define WIN32_LEAN_AND_MEAN
 
+#include "rice/config.h"
 #include "rice/pty.h"
 #include "rice/rice.h"
 #include "rice/router.h"
@@ -1788,7 +1789,12 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam,
         app->bg_brush = CreateSolidBrush(RGB_BG);
         app->cursor_brush = CreateSolidBrush(RGB_CURSOR);
         app->sel_brush = CreateSolidBrush(RGB_SEL_BG);
-        app->zoom = GUI_ZOOM_DEFAULT;
+        {
+            rice_config config;
+
+            rice_config_load(&config);
+            app->zoom = config.zoom > 0 ? config.zoom : GUI_ZOOM_DEFAULT;
+        }
         create_fonts(app);
         return 0;
     }

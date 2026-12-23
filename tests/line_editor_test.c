@@ -495,6 +495,10 @@ int main(void)
     DWORD saved_path_got;
     int n;
 
+    /* Deterministic settings: never read the user's config.ini. */
+    rice_config_defaults(&router_config);
+    router_config_loaded = true;
+
     fixture();
 
     /* rendered scenarios: what the screen looks like while typing */
@@ -765,7 +769,7 @@ int main(void)
         strcpy(usage[usage_count].name, "alpha");
         usage[usage_count].count = 1;
         usage[usage_count++].seq = 11;
-        rank_matches(m, 3, 1);
+        rank_matches(m, 3, L"", 0);
         if (wcscmp(m[0].name, L"beta") != 0 ||
             wcscmp(m[1].name, L"alpha") != 0 ||
             wcscmp(m[2].name, L"gamma") != 0) {
@@ -775,7 +779,7 @@ int main(void)
         } else {
             printf("ok   %-44s\n", "ranking by usage");
         }
-        rank_matches(m, 3, 4); /* exact name beats usage */
+        rank_matches(m, 3, L"beta", 4); /* exact name beats usage */
         if (wcscmp(m[0].name, L"beta") != 0) {
             printf("FAIL %-44s first %ls\n", "ranking exact match", m[0].name);
             failures++;
@@ -888,15 +892,23 @@ int main(void)
         _snwprintf(path, RICE_ARRAY_LEN(path), L"%s\\syntax", dir);
         path[RICE_ARRAY_LEN(path) - 1] = 0;
         DeleteFileW(path); /* start from nothing, even after an earlier run */
-        syntax_save_entry("faketool", "faketool [options] <file>");
+        syntax_save_entry("faketool", "faketool [options] <file>",
+                          "-f --force");
         syntax_load();
-        if (syntax_lookup("faketool", out, sizeof(out)) == 0 ||
-            strcmp(out, "faketool [options] <file>") != 0 ||
-            syntax_lookup("missing", out, sizeof(out)) != 0) {
-            printf("FAIL %-44s got \"%s\"\n", "syntax file round-trip", out);
-            failures++;
-        } else {
-            printf("ok   %-44s\n", "syntax file round-trip");
+        {
+            char flags[RICE_SYNTAX_LINE];
+
+            if (syntax_lookup("faketool", out, sizeof(out)) == 0 ||
+                strcmp(out, "faketool [options] <file>") != 0 ||
+                syntax_lookup("missing", out, sizeof(out)) != 0 ||
+                syntax_lookup_flags("faketool", flags, sizeof(flags)) == 0 ||
+                strcmp(flags, "-f --force") != 0) {
+                printf("FAIL %-44s got \"%s\"\n", "syntax file round-trip",
+                       out);
+                failures++;
+            } else {
+                printf("ok   %-44s\n", "syntax file round-trip");
+            }
         }
         DeleteFileW(path);
         RemoveDirectoryW(dir);
@@ -953,6 +965,21 @@ int main(void)
             failures++;
         } else {
             printf("ok   %-44s\n", "syntax hint only for known commands");
+        }
+        /* `help` reads the same cache */
+        {
+            sink help_out = { (rice_console *)1, NULL, 0, true };
+
+            captured_len = 0;
+            captured[0] = 0;
+            print_help(&help_out, "faketool");
+            if (!strstr(captured, "faketool [options] <file>")) {
+                printf("FAIL %-44s \"%s\"\n", "help shows cached usage",
+                       captured);
+                failures++;
+            } else {
+                printf("ok   %-44s\n", "help shows cached usage");
+            }
         }
 
         EnterCriticalSection(&syntax_lock);
@@ -1324,6 +1351,186 @@ int main(void)
         failures++;
     } else {
         printf("ok   %-44s\n", "foreground ctrl+c stops the tree");
+    }
+
+    /* config.ini parsing: defaults, then the file's keys */
+    {
+        wchar_t save[1024];
+        wchar_t tmp[MAX_PATH];
+        wchar_t dir[1024];
+        wchar_t path[1024];
+        rice_config cfg;
+        FILE *file;
+        DWORD got = GetEnvironmentVariableW(L"LOCALAPPDATA", save,
+                                            RICE_ARRAY_LEN(save));
+
+        GetTempPathW(MAX_PATH, tmp);
+        SetEnvironmentVariableW(L"LOCALAPPDATA", tmp);
+        _snwprintf(dir, RICE_ARRAY_LEN(dir), L"%s\\rice\\config", tmp);
+        dir[RICE_ARRAY_LEN(dir) - 1] = 0;
+        SHCreateDirectoryExW(NULL, dir, NULL);
+        _snwprintf(path, RICE_ARRAY_LEN(path), L"%s\\config.ini", dir);
+        path[RICE_ARRAY_LEN(path) - 1] = 0;
+        file = _wfopen(path, L"wb");
+        if (file) {
+            fputs("[prompt]\nmenu_rows = 3\nfuzzy = off\n"
+                  "[theme]\nprompt = 35\n"
+                  "[shell]\ncmd = C:\\bin\\cmd.exe\n", file);
+            fclose(file);
+        }
+        rice_config_load(&cfg);
+        if (cfg.menu_rows != 3 || cfg.fuzzy || !cfg.syntax ||
+            strcmp(cfg.color_prompt, "35") != 0 ||
+            strcmp(cfg.cmd_shell, "C:\\bin\\cmd.exe") != 0 ||
+            cfg.zoom != 100) {
+            printf("FAIL %-44s rows %d fuzzy %d prompt %s cmd %s\n",
+                   "config file parsed", cfg.menu_rows, cfg.fuzzy,
+                   cfg.color_prompt, cfg.cmd_shell);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "config file parsed");
+        }
+        DeleteFileW(path);
+        RemoveDirectoryW(dir);
+        _snwprintf(dir, RICE_ARRAY_LEN(dir), L"%s\\rice", tmp);
+        dir[RICE_ARRAY_LEN(dir) - 1] = 0;
+        RemoveDirectoryW(dir);
+        if (got)
+            SetEnvironmentVariableW(L"LOCALAPPDATA", save);
+        else
+            SetEnvironmentVariableW(L"LOCALAPPDATA", NULL);
+    }
+
+    /* command dropdown: PATH commands join the list and run on Enter */
+    {
+        wchar_t saved_path[32768];
+        DWORD got = GetEnvironmentVariableW(L"PATH", saved_path,
+                                            RICE_ARRAY_LEN(saved_path));
+        dir_menu menu;
+
+        SetEnvironmentVariableW(L"PATH", cmd_dir);
+        trie_built = false;
+        enter(L"");
+        dir_menu_update(&menu, L"fake");
+        if (menu.count != 3 || !menu.is_cmd[0] ||
+            wcscmp(menu.names[0], L"fakeone") != 0) {
+            printf("FAIL %-44s count %d first %ls\n", "command list ranked",
+                   menu.count, menu.count ? menu.names[0] : L"-");
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "command list ranked");
+        }
+        dir_menu_update(&menu, L"fkone");
+        if (menu.count != 1 || !menu.is_cmd[0] ||
+            wcscmp(menu.names[0], L"fakeone") != 0) {
+            printf("FAIL %-44s count %d\n", "fuzzy command match", menu.count);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "fuzzy command match");
+        }
+        dir_menu_update(&menu, L"fzz");
+        if (menu.count != 0) {
+            printf("FAIL %-44s count %d\n", "fuzzy rejects non-subsequence",
+                   menu.count);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "fuzzy rejects non-subsequence");
+        }
+        menu_case("enter runs a highlighted command", "fake\x1b[B\r",
+                  "fakeone", L"rice-tab-harness");
+        if (got)
+            SetEnvironmentVariableW(L"PATH", saved_path);
+        else
+            SetEnvironmentVariableW(L"PATH", NULL);
+        trie_built = false;
+    }
+
+    /* option and next-word completion after the command */
+    {
+        sink out = { (rice_console *)1, NULL, 0, true };
+
+        syntax_lock_init();
+        EnterCriticalSection(&syntax_lock);
+        syntax_count = 0;
+        strcpy(syntax_cache[syntax_count].name, "faketool");
+        strcpy(syntax_cache[syntax_count].flags, "--verbose -f --force");
+        syntax_cache[syntax_count].state = 2;
+        syntax_count++;
+        LeaveCriticalSection(&syntax_lock);
+        router_history_count = 0;
+        router_history_add("faketool --force all", 20, true);
+        run("flag completes from the cache", "faketool --v\t\r",
+            "faketool --verbose", 0);
+        run("history completes the next word", "faketool --f\t\r",
+            "faketool --force", 0);
+        router_history_count = 0;
+        EnterCriticalSection(&syntax_lock);
+        syntax_count = 0;
+        LeaveCriticalSection(&syntax_lock);
+        (void)out;
+    }
+
+    /* next-command ghost from transitions */
+    {
+        wchar_t save[1024];
+        wchar_t tmp[MAX_PATH];
+        wchar_t dir[1024];
+        wchar_t path[1024];
+        DWORD got = GetEnvironmentVariableW(L"LOCALAPPDATA", save,
+                                            RICE_ARRAY_LEN(save));
+
+        GetTempPathW(MAX_PATH, tmp);
+        SetEnvironmentVariableW(L"LOCALAPPDATA", tmp);
+        transition_count = 0;
+        transition_seq = 0;
+        transitions_loaded = true;
+        last_command[0] = 0;
+        transitions_record("git", 3);
+        transitions_record("status", 6);
+        transitions_record("git", 3);
+        transitions_record("status", 6);
+        transitions_record("git", 3); /* git -> status twice, now on git */
+        run("transition ghost on empty line", "\x1b[C\r", "status", 0);
+        last_command[0] = 0;
+        transition_count = 0;
+        transition_seq = 0;
+        _snwprintf(dir, RICE_ARRAY_LEN(dir), L"%s\\rice\\config", tmp);
+        dir[RICE_ARRAY_LEN(dir) - 1] = 0;
+        _snwprintf(path, RICE_ARRAY_LEN(path), L"%s\\transitions", dir);
+        path[RICE_ARRAY_LEN(path) - 1] = 0;
+        DeleteFileW(path);
+        RemoveDirectoryW(dir);
+        {
+            wchar_t sub[1024];
+
+            _snwprintf(sub, RICE_ARRAY_LEN(sub), L"%s\\rice", tmp);
+            sub[RICE_ARRAY_LEN(sub) - 1] = 0;
+            RemoveDirectoryW(sub);
+        }
+        if (got)
+            SetEnvironmentVariableW(L"LOCALAPPDATA", save);
+        else
+            SetEnvironmentVariableW(L"LOCALAPPDATA", NULL);
+    }
+
+    /* routing extras from config, and shell prefixes in the command word */
+    {
+        char word[64];
+
+        strcpy(router_config.cmd_extra, "mytool");
+        strcpy(router_config.pwsh_extra, "deploy");
+        if (classify("mytool run") != SHELL_CMD ||
+            classify("deploy now") != SHELL_PWSH ||
+            command_word("pwsh: git status", 16, word, sizeof(word)) != 3 ||
+            strcmp(word, "git") != 0) {
+            printf("FAIL %-44s kind %d %d word %s\n", "config routing words",
+                   classify("mytool run"), classify("deploy now"), word);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "config routing words");
+        }
+        router_config.cmd_extra[0] = 0;
+        router_config.pwsh_extra[0] = 0;
     }
 
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "PASSED", failures,

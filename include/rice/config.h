@@ -8,13 +8,14 @@
  *   fuzzy      = on       fuzzy command matching
  *   transitions= on       next-command ghost from command history
  *   menu_rows  = 8        rows the suggestion list shows
+ *   menu_arrows = on      left/right navigate the open list (yazi-style)
  *   format     = %cwd%>   prompt segments: %cwd% %exit% %dur% %time% %git%
  *   line_max   = 4096     editor buffer size (256..65536)
  *   confirm_multiline = off  pasted lines are prefilled, not run
  *   kill_presses = 2      Ctrl+C presses that stop a child
  *
  *   [history]
- *   max    = 32           entries kept in the ring and the file
+ *   max    = 256          entries kept in the ring and the file
  *   dedupe = on           skip a repeated line
  *   failed = off          failed commands may be suggested too
  *
@@ -72,6 +73,7 @@ typedef struct {
     bool fuzzy;
     bool transitions;
     int menu_rows;
+    bool menu_arrows;        /* left/right navigate the open list */
     char prompt_format[128]; /* %cwd% %exit% %dur% %time% %git% */
     int line_max;            /* editor buffer size */
     bool confirm_multiline;  /* pasted lines are prefilled, not run */

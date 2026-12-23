@@ -2679,6 +2679,11 @@ static size_t router_history_suggest(const char *line, size_t len, char *out,
                 a = (unsigned char)(a - 'A' + 'a');
             if (b >= 'A' && b <= 'Z')
                 b = (unsigned char)(b - 'A' + 'a');
+            /* The menu completes with backslashes, typing may use either. */
+            if (a == '/')
+                a = '\\';
+            if (b == '/')
+                b = '\\';
             if (a != b)
                 break;
         }
@@ -3957,6 +3962,10 @@ static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
         sink_raw(ed->out, ed->suggestion, ed->suggestion_len);
         sink_write(ed->out, "\x1b[0m");
     }
+    /* Leftovers from a longer line (backspace, completion) sit on this row,
+     * before the menu rows, so the erase at the end of the frame cannot
+     * reach them: clear the row tail first. */
+    sink_write(ed->out, "\x1b[K");
     wrap_pos(total, ed->cols, &end_row, &end_col);
     wrap_pos(cur, ed->cols, &cur_row, &cur_col);
     below = ed->rows - prompt_row - end_row - 1;
@@ -4099,6 +4108,8 @@ static void editor_delete(line_editor *ed, size_t from, size_t to)
     memmove(ed->buf + from, ed->buf + to, ed->len - to + 1);
     ed->len -= to - from;
     ed->cursor = from;
+    /* A dismissed ghost comes back on the next edit. */
+    ed->suggestion_dismissed = false;
 }
 
 static void editor_insert(line_editor *ed, const char *text, size_t len)
@@ -4112,6 +4123,8 @@ static void editor_insert(line_editor *ed, const char *text, size_t len)
     memcpy(ed->buf + ed->cursor, text, len);
     ed->len += len;
     ed->cursor += len;
+    /* A dismissed ghost comes back on the next edit. */
+    ed->suggestion_dismissed = false;
 }
 
 /* Clipboard text as UTF-8. False when the clipboard has no text. */
@@ -4804,6 +4817,9 @@ static bool transitions_next(char *out, size_t cap)
     for (i = 0; i < transition_count; i++) {
         if (_stricmp(transitions[i].from, last_command) != 0)
             continue;
+        /* A habit, not a coincidence: one pair is not a pattern. */
+        if (transitions[i].count < 2)
+            continue;
         if (!best || transitions[i].count > best->count ||
             (transitions[i].count == best->count &&
              transitions[i].seq > best->seq))
@@ -4981,6 +4997,80 @@ static void editor_menu_complete(line_editor *ed, const char *prompt)
     }
     ed->menu.open = false;
     editor_redraw(ed, prompt, false);
+}
+
+/* Right in the open list: take the selected entry. A directory is entered
+ * and its first entry gets the highlight, like yazi. */
+static void editor_menu_enter(line_editor *ed, const char *prompt)
+{
+    bool is_dir = ed->menu.is_dir[ed->menu.selected];
+
+    editor_menu_complete(ed, prompt);
+    if (!is_dir)
+        return;
+    if (ed->menu.open && ed->menu.count > 0) {
+        ed->menu.selected = 0;
+        ed->menu.moved = true;
+        editor_menu_repaint(ed);
+    }
+}
+
+/* Left in the open list: leave one path segment and select what was left
+ * behind in the parent listing. False when there is no path to leave. */
+static bool editor_menu_back(line_editor *ed, const char *prompt)
+{
+    size_t len = ed->len;
+    size_t start = len;
+    size_t cut;
+    wchar_t removed[RICE_MENU_NAME];
+    int removed_len = 0;
+    int i;
+
+    if (len == 0)
+        return false;
+    if (ed->buf[len - 1] == '\\' || ed->buf[len - 1] == '/') {
+        /* Inside a directory: leave it. */
+        start--;
+        while (start > 0 && ed->buf[start - 1] != '\\' &&
+               ed->buf[start - 1] != '/')
+            start--;
+    } else {
+        /* A partial name after a separator: drop it too. */
+        while (start > 0 && ed->buf[start - 1] != '\\' &&
+               ed->buf[start - 1] != '/')
+            start--;
+        if (start == 0)
+            return false;
+    }
+    removed_len = (int)(len - start);
+    if (removed_len && (ed->buf[start + removed_len - 1] == '\\' ||
+                        ed->buf[start + removed_len - 1] == '/'))
+        removed_len--;
+    if (removed_len > 0)
+        removed_len = MultiByteToWideChar(CP_UTF8, 0, ed->buf + start,
+                                         removed_len, removed,
+                                         RICE_MENU_NAME - 1);
+    if (removed_len < 0)
+        removed_len = 0;
+    removed[removed_len] = 0;
+
+    cut = start;
+    if (cut == 0)
+        cut = len - 1; /* keep the base, drop only the separator */
+    editor_delete(ed, cut, len);
+    editor_menu_sync(ed);
+    ed->menu.selected = 0;
+    ed->menu.moved = ed->menu.open;
+    if (removed_len) {
+        for (i = 0; i < ed->menu.count; i++) {
+            if (_wcsnicmp(ed->menu.names[i], removed, (size_t)removed_len) == 0) {
+                ed->menu.selected = i;
+                break;
+            }
+        }
+    }
+    editor_redraw(ed, prompt, false);
+    return true;
 }
 
 /* Cached options of the line's command that extend `token`. */
@@ -5326,6 +5416,12 @@ static void editor_escape_key(line_editor *ed, const char *params, char final,
         }
         break;
     case 'D':
+        /* With a highlighted list entry, Left leaves one path segment
+         * (yazi-style) when configured; otherwise it moves the cursor. */
+        if (router_cfg()->menu_arrows && ed->cursor == ed->len &&
+            ed->menu.open && ed->menu.moved && ed->menu.count > 0 &&
+            editor_menu_back(ed, prompt))
+            break;
         {
             size_t pos = ctrl_motion(params)
                              ? editor_word_left(ed)
@@ -5338,12 +5434,19 @@ static void editor_escape_key(line_editor *ed, const char *params, char final,
         }
         break;
     case 'C':
-        /* Right at the end of the line accepts the ghost text: it is the
-         * only way to "move right" there, so nothing is taken away. */
-        if (ed->cursor == ed->len && ed->suggestion_len) {
+        /* Right takes what is most explicit: a list entry the user
+         * highlighted, then the inline suggestion, then the list's first
+         * entry. */
+        if (ed->cursor == ed->len && router_cfg()->menu_arrows &&
+            ed->menu.open && ed->menu.moved && ed->menu.count > 0) {
+            editor_menu_enter(ed, prompt);
+        } else if (ed->cursor == ed->len && ed->suggestion_len) {
             editor_insert(ed, ed->suggestion, ed->suggestion_len);
             ed->suggestion_len = 0;
             editor_redraw(ed, prompt, false);
+        } else if (ed->cursor == ed->len && router_cfg()->menu_arrows &&
+                   ed->menu.open && ed->menu.count > 0) {
+            editor_menu_enter(ed, prompt);
         } else {
             size_t pos = ctrl_motion(params)
                              ? editor_word_right(ed)
@@ -5702,12 +5805,16 @@ static int read_line(sink *out, rice_console *console, const char *prompt,
 
     /* The empty-line suggestion (what usually follows the last command)
      * has no keystroke to trigger a redraw: paint it now, after the prompt
-     * the caller already printed. The cursor stays where it was. */
+     * the caller already printed, and put the cursor back before it. */
     editor_update_suggestion(&ed);
     if (ed.suggestion_len) {
+        int width = utf8_columns(ed.suggestion, ed.suggestion_len);
+
         sink_color(out, router_cfg()->color_suggestion);
         sink_raw(out, ed.suggestion, ed.suggestion_len);
         sink_write(out, "\x1b[0m");
+        if (width > 0)
+            sink_printf(out, "\x1b[%dD", width);
     }
 
     for (;;) {

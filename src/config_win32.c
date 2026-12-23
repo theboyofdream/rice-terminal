@@ -43,10 +43,11 @@ void rice_config_defaults(rice_config *config)
     config->fuzzy = true;
     config->transitions = true;
     config->menu_rows = 8;
+    config->menu_arrows = true;
     strcpy(config->prompt_format, "%cwd%> ");
     config->line_max = 4096;
     config->kill_presses = 2;
-    config->history_max = 32;
+    config->history_max = 256;
     config->history_dedupe = true;
     config->probe_timeout_ms = 400;
     strcpy(config->color_prompt, "36");
@@ -182,6 +183,8 @@ void rice_config_load(rice_config *config)
 
                 if (rows > 0 && rows <= 64)
                     config->menu_rows = rows;
+            } else if (strcmp(key, "menu_arrows") == 0) {
+                config->menu_arrows = config_flag(value);
             } else if (strcmp(key, "format") == 0)
                 config_copy(config->prompt_format,
                             sizeof(config->prompt_format), value);

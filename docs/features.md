@@ -227,13 +227,14 @@ syntax      = on    ; usage hint under the line
 fuzzy       = on    ; fuzzy command matching
 transitions = on    ; next-command ghost from command history
 menu_rows   = 8     ; rows the suggestion list shows
+menu_arrows = on    ; left/right navigate the open list (yazi-style)
 format      = %cwd%> ; segments: %cwd% %exit% %dur% %time% %git%
 line_max    = 4096  ; editor buffer size (256..65536)
 confirm_multiline = off ; pasted lines are prefilled, not run
 kill_presses = 2    ; Ctrl+C presses that stop a child
 
 [history]
-max    = 32         ; ring and file entries
+max    = 256        ; ring and file entries
 dedupe = on         ; skip a repeated line
 failed = off        ; failed commands may be suggested too
 

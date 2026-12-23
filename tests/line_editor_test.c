@@ -378,14 +378,17 @@ static void fixture(void)
     CreateDirectoryW(p, NULL);
     {
         int k;
+        wchar_t q[MAX_PATH];
 
         for (k = 0; k < 10; k++) {
-            wchar_t q[MAX_PATH];
-
             _snwprintf(q, MAX_PATH, L"%s\\d%d", p, k);
             q[MAX_PATH - 1] = 0;
             CreateDirectoryW(q, NULL);
         }
+        /* one nested entry so entering d0 lists something */
+        _snwprintf(q, MAX_PATH, L"%s\\d0\\e0", p);
+        q[MAX_PATH - 1] = 0;
+        CreateDirectoryW(q, NULL);
     }
 }
 
@@ -636,6 +639,13 @@ int main(void)
     router_history_add("echo hello", 10, true);
     run("ctrl+p recalls history", "\x10\r", "echo hello", 0);
     run("ghost accepted by right", "ec\x1b[C\r", "echo hello", 0);
+    /* the ghost must come back after editing a line it filled */
+    run("ghost returns after backspace", "ec\x1b[C\x7f\x1b[C\r", "echo hello", 0);
+    run("ghost returns after ctrl+w", "ec\x1b[C\x17\x1b[C\r", "echo hello", 0);
+    /* the menu completes with backslashes; history may hold either */
+    router_history_add("./build/rice.exe", 16, true);
+    run("ghost matches either slash", ".\\build\\rice.ex\x1b[C\r",
+        ".\\build\\rice.exe", 0);
     run("enter keeps the typed line", "ec\r", "ec", 0);
     router_history_add("Echo World", 10, true);
     run("ghost: newest match, disk casing", "ec\x1b[C\r", "echo World", 0);
@@ -1056,6 +1066,27 @@ int main(void)
         enter(L"unique");
         menu_case("tab completes a file", "LI\t\r", "LICENSE", L"unique");
         enter(L"");
+        /* yazi-style: right enters, left backs out, the first entry is
+         * highlighted when a directory is entered */
+        menu_case("right enters and highlights", "many\\\x1b[C\r", "",
+                  L"many\\d0\\e0");
+        enter(L"");
+        /* after entering with Right the caret must sit at the end of the
+         * line, not on a list row */
+        read_one("many\\\x1b[B\x1b[C", 0, line, sizeof(line));
+        scr_clear();
+        scr_feed(captured, captured_len);
+        if (scr_y != 0 || scr_x != 14) {
+            printf("FAIL %-44s cursor %d,%d line \"%s\"\n",
+                   "right keeps the caret on the line", scr_x, scr_y, line);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "right keeps the caret on the line");
+        }
+        enter(L"");
+        menu_case("left backs out to the parent entry",
+                  "many\\d0\\\x1b[B\x1b[D\r", "", L"many\\d0");
+        enter(L"");
         /* space accepts only an entry Up/Down highlighted; an auto-opened
          * list must not eat the space */
         menu_case("space is a space until highlighted", "menu\\a b\r",
@@ -1127,7 +1158,7 @@ int main(void)
          * original draw get 8 more row writes, with no new CRLF (a full
          * redraw would add 8) and no clear. */
         read_one("many\\\x1b[B", 0, line, sizeof(line));
-        if (count_in_last_frame("\x1b[K") != 16 ||
+        if (count_in_last_frame("\x1b[K") != 17 ||
             count_in_last_frame("\r\n") != 8) {
             printf("FAIL %-44s rows %d crlf %d\n",
                    "selection repaints in place",
@@ -1451,6 +1482,17 @@ int main(void)
         }
         menu_case("enter runs a highlighted command", "fake\x1b[B\r",
                   "fakeone", L"rice-tab-harness");
+        menu_case("right completes the highlighted entry",
+                  "fake\x1b[B\x1b[C\r", "fakeone", L"rice-tab-harness");
+        router_config.menu_arrows = false;
+        run("arrows do not navigate when off", "fake\x1b[CX\r", "fakeX", 0);
+        router_config.menu_arrows = true;
+        /* the inline suggestion wins over the list on Right */
+        router_history_count = 0;
+        router_history_add("fakeone alpha", 13, true);
+        menu_case("inline suggestion wins over the list", "fake\x1b[C\r",
+                  "fakeone alpha", L"rice-tab-harness");
+        router_history_count = 0;
         if (got)
             SetEnvironmentVariableW(L"PATH", saved_path);
         else
@@ -1503,6 +1545,14 @@ int main(void)
         transitions_record("git", 3);
         transitions_record("status", 6);
         transitions_record("git", 3); /* git -> status twice, now on git */
+        /* the ghost is painted with the cursor put back before it */
+        read_one("", 0, line, sizeof(line));
+        if (!strstr(captured, "status") || !strstr(captured, "\x1b[6D")) {
+            printf("FAIL %-44s\n", "empty ghost keeps the cursor");
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "empty ghost keeps the cursor");
+        }
         run("transition ghost on empty line", "\x1b[C\r", "status", 0);
         last_command[0] = 0;
         transition_count = 0;
@@ -1711,6 +1761,41 @@ int main(void)
         } else {
             printf("ok   %-44s\n", "hidden files follow config");
         }
+    }
+
+    /* backspace over a line brings the rest back as gray ghost text */
+    {
+        wchar_t gp[MAX_PATH];
+
+        _snwprintf(gp, MAX_PATH, L"%s\\ghostfile.txt", root);
+        gp[MAX_PATH - 1] = 0;
+        touch(gp);
+        enter(L"");
+        router_history_count = 0;
+        router_history_add("ghostfile.txt", 13, true);
+        read_one("ghostfile.tx\x7f", 0, line, sizeof(line));
+        if (count_in_last_frame("\x1b[90mxt") != 1) {
+            printf("FAIL %-44s\n", "backspace restores the ghost");
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "backspace restores the ghost");
+        }
+        DeleteFileW(gp);
+        router_history_count = 0;
+    }
+    /* the ghost of a path keeps its color */
+    {
+        enter(L"");
+        router_history_count = 0;
+        router_history_add(".\\build\\rice.exe", 16, true);
+        read_one(".\\", 0, line, sizeof(line));
+        if (count_in_last_frame("\x1b[90mbuild") != 1) {
+            printf("FAIL %-44s\n", "path ghost is gray");
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "path ghost is gray");
+        }
+        router_history_count = 0;
     }
 
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "PASSED", failures,

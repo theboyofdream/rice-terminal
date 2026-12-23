@@ -2995,21 +2995,25 @@ static void editor_update_suggestion(line_editor *ed)
 
 /* A usage line per command, probed once in the background the first time a
  * command runs (the shells at startup) and kept in a plain array of structs
- * backed by a file next to the history. Showing the hint costs the editor
- * one short locked scan; a probe never touches the input loop. */
+ * backed by a file next to the history. The same probe keeps a short cleaned
+ * excerpt of the help text for `help`'s full-text search. Showing the hint
+ * costs the editor one short locked scan; a probe never touches the input
+ * loop. */
 
 #define RICE_SYNTAX_MAX 128
 #define RICE_SYNTAX_NAME 64
 #define RICE_SYNTAX_QUEUE 8
-#define RICE_SYNTAX_FILE_MAX (64 * 1024)
+#define RICE_SYNTAX_FILE_MAX (256 * 1024)
 #define RICE_SYNTAX_HEADER "rice-syntax 1"
 #define RICE_SYNTAX_CAPTURE 2048
+#define RICE_SYNTAX_DOCS 512
 #define RICE_SYNTAX_PWSH_TIMEOUT 3000
 
 typedef struct {
     char name[RICE_SYNTAX_NAME];
     char syntax[RICE_SYNTAX_LINE];
     char flags[RICE_SYNTAX_LINE]; /* space separated options from help */
+    char docs[RICE_SYNTAX_DOCS];  /* cleaned help excerpt, searched by `help` */
     unsigned char state;         /* 0 empty, 1 queued, 2 probed */
 } syntax_entry;
 
@@ -3121,8 +3125,9 @@ static void syntax_save_all(void)
     EnterCriticalSection(&syntax_lock);
     for (i = 0; i < syntax_count; i++)
         if (syntax_cache[i].state == 2)
-            fprintf(file, "%s\t%s\t%s\n", syntax_cache[i].name,
-                    syntax_cache[i].syntax, syntax_cache[i].flags);
+            fprintf(file, "%s\t%s\t%s\t%s\n", syntax_cache[i].name,
+                    syntax_cache[i].syntax, syntax_cache[i].flags,
+                    syntax_cache[i].docs);
     LeaveCriticalSection(&syntax_lock);
     fclose(file);
 }
@@ -3131,7 +3136,7 @@ static void syntax_save_all(void)
  * grows past the cap; a duplicate name is skipped on load. Runs in the
  * worker, never at the prompt. */
 static void syntax_save_entry(const char *name, const char *syntax,
-                              const char *flags)
+                              const char *flags, const char *docs)
 {
     wchar_t dir[1024];
     wchar_t path[1024];
@@ -3148,7 +3153,7 @@ static void syntax_save_entry(const char *name, const char *syntax,
     if (file) {
         if (fresh)
             fputs(RICE_SYNTAX_HEADER "\n", file);
-        fprintf(file, "%s\t%s\t%s\n", name, syntax, flags);
+        fprintf(file, "%s\t%s\t%s\t%s\n", name, syntax, flags, docs);
         fclose(file);
     }
     if (!GetFileAttributesExW(path, GetFileExInfoStandard, &info))
@@ -3162,7 +3167,7 @@ static void syntax_load(void)
 {
     wchar_t path[1024];
     FILE *file;
-    char line[RICE_SYNTAX_NAME + RICE_SYNTAX_LINE + 8];
+    char line[RICE_SYNTAX_NAME + RICE_SYNTAX_LINE * 2 + RICE_SYNTAX_DOCS + 8];
 
     if (syntax_loaded)
         return;
@@ -3188,10 +3193,17 @@ static void syntax_load(void)
             continue;
         *tab = 0;
         {
+            /* Old records have three fields (name, syntax, flags); the docs
+             * excerpt is a fourth field and simply stays empty for them. */
             char *flags = strchr(tab + 1, '\t');
+            char *docs = NULL;
 
-            if (flags)
+            if (flags) {
                 *flags++ = 0;
+                docs = strchr(flags, '\t');
+                if (docs)
+                    *docs++ = 0;
+            }
             if (strlen(line) >= RICE_SYNTAX_NAME ||
                 strlen(tab + 1) >= RICE_SYNTAX_LINE || syntax_slot(line))
                 continue;
@@ -3202,6 +3214,9 @@ static void syntax_load(void)
             syntax_cache[syntax_count].flags[0] = 0;
             if (flags && strlen(flags) < RICE_SYNTAX_LINE)
                 strcpy(syntax_cache[syntax_count].flags, flags);
+            syntax_cache[syntax_count].docs[0] = 0;
+            if (docs && strlen(docs) < RICE_SYNTAX_DOCS)
+                strcpy(syntax_cache[syntax_count].docs, docs);
             syntax_cache[syntax_count].state = 2;
             syntax_count++;
         }
@@ -3492,7 +3507,8 @@ static DWORD syntax_timeout(void)
  * True when a usage line was found. */
 static bool syntax_probe_line(const wchar_t *command_line, const char *name,
                               UINT codepage, DWORD timeout_ms, char *out,
-                              size_t cap, char *flags, size_t flags_cap)
+                              size_t cap, char *flags, size_t flags_cap,
+                              char *docs, size_t docs_cap)
 {
     char raw[RICE_SYNTAX_CAPTURE];
     size_t len = syntax_capture(command_line, codepage, raw, sizeof(raw),
@@ -3500,6 +3516,8 @@ static bool syntax_probe_line(const wchar_t *command_line, const char *name,
 
     if (len == 0)
         return false;
+    if (docs_cap)
+        syntax_clean(raw, strlen(raw), docs, docs_cap);
     syntax_collect_flags(raw, flags, flags_cap);
     return syntax_extract(raw, name, out, cap);
 }
@@ -3520,9 +3538,9 @@ static bool is_ps_word(const char *name)
 /* Fills `out` with the usage line for one command, cheapest source first:
  * builtin help for cmd words, Get-Command for PowerShell words, the usual
  * -h/--help//? ladder for everything else. Options seen in the help land in
- * `flags`. */
+ * `flags`, the cleaned help text in `docs`. */
 static void syntax_probe(const char *name, char *out, size_t cap, char *flags,
-                         size_t flags_cap)
+                         size_t flags_cap, char *docs, size_t docs_cap)
 {
     wchar_t wide[RICE_SYNTAX_NAME];
     wchar_t command[2048];
@@ -3533,6 +3551,8 @@ static void syntax_probe(const char *name, char *out, size_t cap, char *flags,
 
     out[0] = 0;
     flags[0] = 0;
+    if (docs_cap)
+        docs[0] = 0;
     wide_from_utf8_buf(name, wide, RICE_ARRAY_LEN(wide));
     if (!wide[0])
         return;
@@ -3553,7 +3573,7 @@ static void syntax_probe(const char *name, char *out, size_t cap, char *flags,
                    cmd_shell());
         command[RICE_ARRAY_LEN(command) - 1] = 0;
         syntax_probe_line(command, base, GetOEMCP(), syntax_timeout(), out,
-                          cap, flags, flags_cap);
+                          cap, flags, flags_cap, docs, docs_cap);
         return;
     }
     if (shell && (_stricmp(base, "pwsh") == 0 ||
@@ -3561,7 +3581,7 @@ static void syntax_probe(const char *name, char *out, size_t cap, char *flags,
         _snwprintf(command, RICE_ARRAY_LEN(command), L"\"%ls\" -?", shell);
         command[RICE_ARRAY_LEN(command) - 1] = 0;
         syntax_probe_line(command, base, CP_UTF8, RICE_SYNTAX_PWSH_TIMEOUT,
-                          out, cap, flags, flags_cap);
+                          out, cap, flags, flags_cap, docs, docs_cap);
         return;
     }
 
@@ -3573,13 +3593,13 @@ static void syntax_probe(const char *name, char *out, size_t cap, char *flags,
                    cmd_shell(), wide);
         command[RICE_ARRAY_LEN(command) - 1] = 0;
         if (syntax_probe_line(command, base, GetOEMCP(), syntax_timeout(),
-                              out, cap, flags, flags_cap))
+                              out, cap, flags, flags_cap, docs, docs_cap))
             return;
         _snwprintf(command, RICE_ARRAY_LEN(command),
                    L"\"%ls\" /d /c help %ls", cmd_shell(), wide);
         command[RICE_ARRAY_LEN(command) - 1] = 0;
         syntax_probe_line(command, base, GetOEMCP(), syntax_timeout(), out,
-                          cap, flags, flags_cap);
+                          cap, flags, flags_cap, docs, docs_cap);
         return;
     }
 
@@ -3607,7 +3627,7 @@ static void syntax_probe(const char *name, char *out, size_t cap, char *flags,
             }
             if (syntax_probe_line(command, base, CP_UTF8,
                                   RICE_SYNTAX_PWSH_TIMEOUT, out, cap, flags,
-                                  flags_cap))
+                                  flags_cap, docs, docs_cap))
                 return;
         }
         return;
@@ -3623,7 +3643,7 @@ static void syntax_probe(const char *name, char *out, size_t cap, char *flags,
             command[RICE_ARRAY_LEN(command) - 1] = 0;
             if (syntax_probe_line(command, base, GetOEMCP(),
                                   syntax_timeout(), out, cap, flags,
-                                  flags_cap))
+                                  flags_cap, docs, docs_cap))
                 return;
         }
     }
@@ -3638,6 +3658,7 @@ static DWORD WINAPI syntax_thread_main(LPVOID param)
             char name[RICE_SYNTAX_NAME];
             char syntax[RICE_SYNTAX_LINE];
             char flags[RICE_SYNTAX_LINE];
+            char docs[RICE_SYNTAX_DOCS];
             syntax_entry *entry;
 
             if (syntax_stop)
@@ -3652,7 +3673,8 @@ static DWORD WINAPI syntax_thread_main(LPVOID param)
             syntax_queue_count--;
             LeaveCriticalSection(&syntax_lock);
 
-            syntax_probe(name, syntax, sizeof(syntax), flags, sizeof(flags));
+            syntax_probe(name, syntax, sizeof(syntax), flags, sizeof(flags),
+                         docs, sizeof(docs));
 
             EnterCriticalSection(&syntax_lock);
             entry = syntax_slot(name);
@@ -3661,10 +3683,12 @@ static DWORD WINAPI syntax_thread_main(LPVOID param)
                 entry->syntax[sizeof(entry->syntax) - 1] = 0;
                 memcpy(entry->flags, flags, sizeof(entry->flags));
                 entry->flags[sizeof(entry->flags) - 1] = 0;
+                memcpy(entry->docs, docs, sizeof(entry->docs));
+                entry->docs[sizeof(entry->docs) - 1] = 0;
                 entry->state = 2;
             }
             LeaveCriticalSection(&syntax_lock);
-            syntax_save_entry(name, syntax, flags);
+            syntax_save_entry(name, syntax, flags, docs);
         }
     }
 }
@@ -3716,6 +3740,8 @@ static void syntax_enqueue(const char *name)
         entry = &syntax_cache[syntax_count++];
         strcpy(entry->name, name);
         entry->syntax[0] = 0;
+        entry->flags[0] = 0;
+        entry->docs[0] = 0;
         entry->state = 0;
     }
     if (entry->state == 0 && syntax_queue_count < RICE_SYNTAX_QUEUE) {
@@ -6560,9 +6586,79 @@ static int cursor_style_param(void)
 /* dispatch                                                           */
 /* ------------------------------------------------------------------ */
 
+/* Case-insensitive occurrence of a counted word inside `text`. */
+static const char *word_in_text(const char *text, const char *word, size_t len)
+{
+    if (len == 0)
+        return NULL;
+    for (; *text; text++)
+        if (_strnicmp(text, word, len) == 0)
+            return text;
+    return NULL;
+}
+
+/* True when every whitespace separated word of `query` occurs (case
+ * insensitively) in the entry's name, usage line, options or docs. */
+static bool help_entry_matches(const syntax_entry *entry, const char *query)
+{
+    const char *at = query;
+
+    while (*at) {
+        const char *start;
+        size_t len;
+
+        while (*at == ' ' || *at == '\t')
+            at++;
+        if (!*at)
+            break;
+        start = at;
+        while (*at && *at != ' ' && *at != '\t')
+            at++;
+        len = (size_t)(at - start);
+        if (!word_in_text(entry->name, start, len) &&
+            !word_in_text(entry->syntax, start, len) &&
+            !word_in_text(entry->flags, start, len) &&
+            !word_in_text(entry->docs, start, len))
+            return false;
+    }
+    return true;
+}
+
+/* One-line excerpt of `docs` around `hit`: about 60 bytes of context on
+ * each side, with "..." where it was cut. */
+static void help_snippet(const char *docs, const char *hit, size_t hit_len,
+                         char *out, size_t cap)
+{
+    size_t len = strlen(docs);
+    size_t start = (size_t)(hit - docs);
+    size_t end = start + hit_len;
+    int used;
+
+    if (cap == 0)
+        return;
+    if (start > 60)
+        start -= 60;
+    else
+        start = 0;
+    while (start > 0 && ((unsigned char)docs[start] & 0xC0) == 0x80)
+        start--;
+    if (end + 60 < len)
+        end += 60;
+    else
+        end = len;
+    while (end > start && end < len &&
+           ((unsigned char)docs[end] & 0xC0) == 0x80)
+        end--;
+    used = _snprintf(out, cap, "%s%.*s%s", start > 0 ? "..." : "",
+                     (int)(end - start), docs + start, end < len ? "..." : "");
+    if (used < 0 || (size_t)used >= cap)
+        out[cap - 1] = 0;
+}
+
 /* `help`: what the syntax cache knows. No argument lists every cached
- * command; a command shows its usage line and options; any other text
- * searches names, usage lines and options. */
+ * command; a command shows its usage line, options and cached help text;
+ * any other text searches names, usage lines, options and help text, one
+ * word at a time (all words must match) and shows where each hit was. */
 static void print_help(sink *out, const char *argument)
 {
     const char *text = skip_space(argument);
@@ -6579,29 +6675,59 @@ static void print_help(sink *out, const char *argument)
     EnterCriticalSection(&syntax_lock);
     for (i = 0; i < syntax_count; i++) {
         const syntax_entry *entry = &syntax_cache[i];
+        bool exact;
         bool match;
 
         if (entry->state != 2)
             continue;
+        exact = word != 0 && _stricmp(entry->name, name) == 0;
         if (word == 0)
             match = entry->syntax[0] != 0;
-        else if (_stricmp(entry->name, name) == 0)
+        else if (exact)
             match = true;
         else
-            match = strstr(entry->name, text) != NULL ||
-                    strstr(entry->syntax, text) != NULL ||
-                    strstr(entry->flags, text) != NULL;
+            match = help_entry_matches(entry, text);
         if (!match)
             continue;
         found = true;
         if (word == 0) {
             sink_printf(out, "%-18s %s\r\n", entry->name, entry->syntax);
+            continue;
+        }
+        sink_printf(out, "%s\r\n", entry->name);
+        if (entry->syntax[0])
+            sink_printf(out, "  %s\r\n", entry->syntax);
+        if (entry->flags[0])
+            sink_printf(out, "  options: %s\r\n", entry->flags);
+        if (!entry->docs[0])
+            continue;
+        if (exact) {
+            sink_printf(out, "  %s\r\n", entry->docs);
         } else {
-            sink_printf(out, "%s\r\n", entry->name);
-            if (entry->syntax[0])
-                sink_printf(out, "  %s\r\n", entry->syntax);
-            if (entry->flags[0])
-                sink_printf(out, "  options: %s\r\n", entry->flags);
+            const char *at = text;
+
+            while (*at) {
+                const char *start;
+                const char *hit;
+                size_t len;
+                char snippet[256];
+
+                while (*at == ' ' || *at == '\t')
+                    at++;
+                if (!*at)
+                    break;
+                start = at;
+                while (*at && *at != ' ' && *at != '\t')
+                    at++;
+                len = (size_t)(at - start);
+                hit = word_in_text(entry->docs, start, len);
+                if (hit) {
+                    help_snippet(entry->docs, hit, len, snippet,
+                                 sizeof(snippet));
+                    sink_printf(out, "  %s\r\n", snippet);
+                    break;
+                }
+            }
         }
     }
     LeaveCriticalSection(&syntax_lock);

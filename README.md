@@ -180,8 +180,8 @@ Builtins handled by rice itself:
 - `set NAME=VALUE`, `set "NAME=VALUE"`, `set NAME=` — change or remove an
   environment variable for the rest of the session.
 - `cls`, `clear` — clear the screen.
-- `help [word]` — list, show or search the cached command usage lines and
-  options (`cmd: help x` reaches cmd's own help).
+- `help [word]` — list, show or search the cached command usage lines,
+  options and help text (`cmd: help x` reaches cmd's own help).
 - `exit`, `quit` — leave rice (in the window, close it).
 
 ## Sessions

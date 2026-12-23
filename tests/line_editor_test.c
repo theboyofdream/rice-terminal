@@ -937,21 +937,52 @@ int main(void)
         path[RICE_ARRAY_LEN(path) - 1] = 0;
         DeleteFileW(path); /* start from nothing, even after an earlier run */
         syntax_save_entry("faketool", "faketool [options] <file>",
-                          "-f --force");
+                          "-f --force",
+                          "faketool copies a file; banana mode is extra");
         syntax_load();
         {
             char flags[RICE_SYNTAX_LINE];
+            syntax_entry *entry = syntax_slot("faketool");
 
             if (syntax_lookup("faketool", out, sizeof(out)) == 0 ||
                 strcmp(out, "faketool [options] <file>") != 0 ||
                 syntax_lookup("missing", out, sizeof(out)) != 0 ||
                 syntax_lookup_flags("faketool", flags, sizeof(flags)) == 0 ||
-                strcmp(flags, "-f --force") != 0) {
+                strcmp(flags, "-f --force") != 0 || !entry ||
+                strcmp(entry->docs,
+                       "faketool copies a file; banana mode is extra") != 0) {
                 printf("FAIL %-44s got \"%s\"\n", "syntax file round-trip",
                        out);
                 failures++;
             } else {
                 printf("ok   %-44s\n", "syntax file round-trip");
+            }
+        }
+        /* a record written before docs existed still loads */
+        {
+            FILE *file;
+
+            EnterCriticalSection(&syntax_lock);
+            syntax_count = 0;
+            LeaveCriticalSection(&syntax_lock);
+            syntax_loaded = false;
+            file = _wfopen(path, L"wb");
+            if (file) {
+                fputs(RICE_SYNTAX_HEADER "\n", file);
+                fputs("legacytool\tlegacytool [x]\t-x\n", file);
+                fclose(file);
+            }
+            syntax_load();
+            {
+                syntax_entry *entry = syntax_slot("legacytool");
+
+                if (!entry || strcmp(entry->syntax, "legacytool [x]") != 0 ||
+                    strcmp(entry->flags, "-x") != 0 || entry->docs[0] != 0) {
+                    printf("FAIL %-44s\n", "syntax legacy record");
+                    failures++;
+                } else {
+                    printf("ok   %-44s\n", "syntax legacy record");
+                }
             }
         }
         DeleteFileW(path);
@@ -980,6 +1011,9 @@ int main(void)
         syntax_count = 0;
         strcpy(syntax_cache[syntax_count].name, "faketool");
         strcpy(syntax_cache[syntax_count].syntax, "faketool [options] <file>");
+        strcpy(syntax_cache[syntax_count].flags, "-f --force");
+        strcpy(syntax_cache[syntax_count].docs,
+               "faketool copies a file; the banana mode is experimental");
         syntax_cache[syntax_count].state = 2;
         syntax_count++;
         LeaveCriticalSection(&syntax_lock);
@@ -1017,12 +1051,72 @@ int main(void)
             captured_len = 0;
             captured[0] = 0;
             print_help(&help_out, "faketool");
-            if (!strstr(captured, "faketool [options] <file>")) {
+            if (!strstr(captured, "faketool [options] <file>") ||
+                !strstr(captured, "options: -f --force") ||
+                !strstr(captured, "the banana mode")) {
                 printf("FAIL %-44s \"%s\"\n", "help shows cached usage",
                        captured);
                 failures++;
             } else {
                 printf("ok   %-44s\n", "help shows cached usage");
+            }
+
+            captured_len = 0;
+            captured[0] = 0;
+            print_help(&help_out, "banana");
+            if (!strstr(captured, "faketool") ||
+                strstr(captured, "nothing cached")) {
+                printf("FAIL %-44s \"%s\"\n", "help searches the docs",
+                       captured);
+                failures++;
+            } else {
+                printf("ok   %-44s\n", "help searches the docs");
+            }
+
+            captured_len = 0;
+            captured[0] = 0;
+            print_help(&help_out, "BANANA");
+            if (!strstr(captured, "faketool") ||
+                strstr(captured, "nothing cached")) {
+                printf("FAIL %-44s \"%s\"\n", "help search ignores case",
+                       captured);
+                failures++;
+            } else {
+                printf("ok   %-44s\n", "help search ignores case");
+            }
+
+            captured_len = 0;
+            captured[0] = 0;
+            print_help(&help_out, "banana experimental");
+            if (!strstr(captured, "faketool") ||
+                strstr(captured, "nothing cached")) {
+                printf("FAIL %-44s \"%s\"\n", "help search needs every word",
+                       captured);
+                failures++;
+            } else {
+                printf("ok   %-44s\n", "help search needs every word");
+            }
+
+            captured_len = 0;
+            captured[0] = 0;
+            print_help(&help_out, "banana zebra");
+            if (!strstr(captured, "nothing cached for")) {
+                printf("FAIL %-44s \"%s\"\n",
+                       "help search rejects half a query", captured);
+                failures++;
+            } else {
+                printf("ok   %-44s\n", "help search rejects half a query");
+            }
+
+            captured_len = 0;
+            captured[0] = 0;
+            print_help(&help_out, "kiwi");
+            if (!strstr(captured, "nothing cached")) {
+                printf("FAIL %-44s \"%s\"\n", "help reports unknown words",
+                       captured);
+                failures++;
+            } else {
+                printf("ok   %-44s\n", "help reports unknown words");
             }
         }
 

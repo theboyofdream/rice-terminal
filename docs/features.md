@@ -95,8 +95,10 @@ mode and runs its own line editor on top of it.
   for programs; `/?` and `help` for cmd words; `Get-Command -Syntax` and
   `Get-Help` for PowerShell words. Options found in the help are cached too.
 - `help` builtin: no argument lists every cached command, `help <command>`
-  shows its usage line and options, any other text searches names, usage
-  lines and options. `cmd: help <x>` still reaches cmd's own help.
+  shows its usage line, options and cached help text, any other text
+  searches names, usage lines, options and the full cached help text (every
+  word must match, case does not). `cmd: help <x>` still reaches cmd's own
+  help.
 - Next-command suggestion: on an empty line the ghost text offers what
   usually followed the last command, learned from command pairs in
   `config\transitions`. Toggle with `[prompt] transitions`.
@@ -317,7 +319,5 @@ journal = on
 - A POSIX backend behind the same `pty`/`console` interfaces (the router
   targets cmd and pwsh; there is no POSIX pty/console layer yet).
 - Subcommand-aware completion specs (beyond cached options and history).
-- Full-text documentation index (help searches the cached usage lines and
-  options today).
 - Tab width (no prompt surface uses it yet).
 - Relocating the data directories beyond `RICE_SESSION_DIR`.

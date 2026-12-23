@@ -19,7 +19,7 @@
  *   dedupe = on           skip a repeated line
  *   failed = off          failed commands may be suggested too
  *
- *   [syntax]
+ *   [syntax]              help probes cached behind hints and `help`
  *   timeout_ms = 400      help probe deadline
  *   skip       = foo,bar  commands never probed
  *

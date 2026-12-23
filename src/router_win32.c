@@ -2325,8 +2325,10 @@ static bool is_drive_change(const char *line)
  * Executed lines are also kept in a small session history, and the rest of
  * the most recent entry that extends the current line is shown after the
  * cursor as dim ghost text. Right at the end of the line accepts it, and it
- * is only drawn when it fits on the current row. Esc closes the list, then
- * the ghost, then clears the line, as cmd does.
+ * is only drawn when it fits on the current row. Ctrl+R searches the history
+ * incrementally: the match is drawn under a search prompt instead of the
+ * line, and the line itself is left alone until the search is accepted.
+ * Esc closes the list, then the ghost, then clears the line, as cmd does.
  *
  * Known limits: display width counts codepoints, so wide (CJK) and combining
  * characters can misplace the cursor; the terminal size is read once per
@@ -2391,6 +2393,10 @@ typedef struct {
     char syntax[RICE_SYNTAX_LINE]; /* usage hint under the line, not in buf */
     size_t syntax_len;
     size_t hist_index; /* entry shown by Up/Down; count means the fresh line */
+    bool search_active; /* Ctrl+R incremental search is showing */
+    char search[128];   /* the search query, never in buf */
+    size_t search_len;
+    size_t search_at;   /* matched history entry, (size_t)-1 for none */
     dir_menu menu;
 } line_editor;
 
@@ -2703,6 +2709,53 @@ static size_t router_history_suggest(const char *line, size_t len, char *out,
         return suffix_len;
     }
     return 0;
+}
+
+/* Case-insensitive substring test for history search (ASCII folds, like the
+ * ghost suggestion). An empty query matches everything. */
+static bool history_contains(const char *entry, const char *query,
+                             size_t query_len)
+{
+    size_t entry_len = strlen(entry);
+    size_t i;
+
+    if (query_len == 0)
+        return true;
+    if (entry_len < query_len)
+        return false;
+    for (i = 0; i + query_len <= entry_len; i++) {
+        size_t k;
+
+        for (k = 0; k < query_len; k++) {
+            unsigned char a = (unsigned char)entry[i + k];
+            unsigned char b = (unsigned char)query[k];
+
+            if (a >= 'A' && a <= 'Z')
+                a = (unsigned char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z')
+                b = (unsigned char)(b - 'A' + 'a');
+            if (a != b)
+                break;
+        }
+        if (k == query_len)
+            return true;
+    }
+    return false;
+}
+
+/* The next older entry matching the query, starting below `from`; (size_t)-1
+ * when there is none. */
+static size_t history_search_find(size_t from, const char *query,
+                                  size_t query_len)
+{
+    size_t i = from;
+
+    while (i > 0) {
+        i--;
+        if (history_contains(router_history[i], query, query_len))
+            return i;
+    }
+    return (size_t)-1;
 }
 
 /* Decides what ghost text the current line shows. Visual only: nothing here
@@ -3926,12 +3979,38 @@ static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
     int cur_row, cur_col;
     int prompt_row = 0;
     int below;
-    int total = ed->prompt_cols + utf8_columns(ed->buf, ed->len);
-    int cur = ed->prompt_cols + utf8_columns(ed->buf, ed->cursor);
+    char search_prompt[192];
+    const char *shown = prompt;
+    const char *text = ed->buf;
+    size_t len = ed->len;
+    size_t cursor = ed->cursor;
+    int prompt_cols = ed->prompt_cols;
+    int total;
+    int cur;
 
-    editor_update_suggestion(ed);
-    editor_update_syntax(ed);
-    editor_menu_sync(ed);
+    if (ed->search_active) {
+        const char *match = ed->search_at < router_history_count
+                                ? router_history[ed->search_at]
+                                : "";
+        bool failed = ed->search_at >= router_history_count &&
+                      ed->search_len > 0;
+
+        snprintf(search_prompt, sizeof(search_prompt),
+                 "(%sreverse-i-search)`%s': ", failed ? "failed " : "",
+                 ed->search);
+        shown = search_prompt;
+        prompt_cols = utf8_columns(shown, strlen(shown));
+        text = match;
+        len = strlen(match);
+        cursor = len;
+        ed->suggestion_len = 0;
+    } else {
+        editor_update_suggestion(ed);
+        editor_update_syntax(ed);
+        editor_menu_sync(ed);
+    }
+    total = prompt_cols + utf8_columns(text, len);
+    cur = prompt_cols + utf8_columns(text, cursor);
     wrap_pos(ed->drawn_abs, ed->cols, &old_row, &old_col);
     {
         /* Where the prompt starts on screen, so the list knows how many
@@ -3951,11 +4030,11 @@ static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
         sink_write(ed->out, "\r");
     }
     sink_color(ed->out, router_cfg()->color_prompt);
-    sink_printf(ed->out, "%s\x1b[0m", prompt);
-    sink_raw(ed->out, ed->buf, ed->len);
+    sink_printf(ed->out, "%s\x1b[0m", shown);
+    sink_raw(ed->out, text, len);
     /* Ghost text after the line. It is only shown when it fits on this row,
      * so the cursor math below (which ignores it) stays correct. */
-    if (ed->suggestion_len) {
+    if (!ed->search_active && ed->suggestion_len) {
         /* Gray (SGR 90) by default, not dim: conhost renders SGR 2 as
          * normal text. */
         sink_color(ed->out, router_cfg()->color_suggestion);
@@ -3978,7 +4057,8 @@ static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
         /* The usage hint sits under the line, never under the list: the
          * list rows are repainted in place and must stay the last thing
          * drawn. Only one row is used, and only when one is free. */
-        if (!ed->menu.open && ed->syntax_len && below - extra >= 1) {
+        if (!ed->menu.open && !ed->search_active && ed->syntax_len &&
+            below - extra >= 1) {
             sink_write(ed->out, "\r\n");
             sink_color(ed->out, router_cfg()->color_hint);
             sink_raw(ed->out, ed->syntax, ed->syntax_len);
@@ -4061,12 +4141,18 @@ static void editor_cancel_display(line_editor *ed)
     ed->drawn_abs = 0;
 }
 
+static void editor_search_cancel(line_editor *ed, const char *prompt);
+
 /* Esc, in layers like cmd's line editor: first closes the directory list,
  * then hides the ghost text until the next edit or cursor move, and with
  * nothing left to dismiss clears the line. */
 static void editor_dismiss(line_editor *ed, const char *prompt)
 {
     ed->esc_state = 0;
+    if (ed->search_active) {
+        editor_search_cancel(ed, prompt);
+        return;
+    }
     if (ed->menu.open) {
         ed->menu.open = false;
         editor_redraw(ed, prompt, false);
@@ -4125,6 +4211,126 @@ static void editor_insert(line_editor *ed, const char *text, size_t len)
     ed->cursor += len;
     /* A dismissed ghost comes back on the next edit. */
     ed->suggestion_dismissed = false;
+}
+
+/* ---------------------------------------------------------------- */
+/* history search (Ctrl+R)                                           */
+/* ---------------------------------------------------------------- */
+
+/* The match is drawn in place of the line, so buf stays untouched until the
+ * search is accepted; cancelling needs no saved copy. */
+
+static void editor_search_query(line_editor *ed, const char *prompt)
+{
+    ed->search_at = history_search_find(router_history_count, ed->search,
+                                        ed->search_len);
+    if (ed->search_at == (size_t)-1 && ed->search_len)
+        editor_beep(ed);
+    editor_redraw(ed, prompt, false);
+}
+
+static void editor_search_next(line_editor *ed, const char *prompt)
+{
+    size_t from = ed->search_at == (size_t)-1 ? router_history_count
+                                              : ed->search_at;
+    size_t found = history_search_find(from, ed->search, ed->search_len);
+
+    if (found == (size_t)-1) {
+        /* Keep the current match, like readline, and just complain. */
+        editor_beep(ed);
+        return;
+    }
+    ed->search_at = found;
+    editor_redraw(ed, prompt, false);
+}
+
+static void editor_search_start(line_editor *ed, const char *prompt)
+{
+    if (!ed->search_active) {
+        ed->search_active = true;
+        ed->search_len = 0;
+        ed->search[0] = 0;
+        ed->search_at = (size_t)-1;
+        ed->menu.open = false;
+        ed->suggestion_len = 0;
+    }
+    editor_search_next(ed, prompt);
+}
+
+static void editor_search_accept(line_editor *ed)
+{
+    size_t len;
+
+    if (ed->search_at < router_history_count) {
+        const char *match = router_history[ed->search_at];
+
+        len = strlen(match);
+        if (len > ed->cap - 1)
+            len = ed->cap - 1;
+        editor_replace(ed, 0, ed->len, match, len);
+        ed->hist_index = ed->search_at;
+    }
+    ed->search_active = false;
+    ed->search_len = 0;
+    ed->search_at = (size_t)-1;
+}
+
+static void editor_search_cancel(line_editor *ed, const char *prompt)
+{
+    ed->search_active = false;
+    ed->search_len = 0;
+    ed->search_at = (size_t)-1;
+    editor_redraw(ed, prompt, false);
+}
+
+typedef enum {
+    SEARCH_HANDLED = 0,
+    SEARCH_SUBMIT, /* the match was accepted and Enter still runs it */
+    SEARCH_PASS,   /* the search ended; handle the byte normally */
+} search_action;
+
+static search_action editor_search_key(line_editor *ed, const char *prompt,
+                                       unsigned char byte)
+{
+    switch (byte) {
+    case 0x12: /* Ctrl+R: next older match */
+        editor_search_next(ed, prompt);
+        return SEARCH_HANDLED;
+    case 0x07: /* Ctrl+G */
+        editor_search_cancel(ed, prompt);
+        return SEARCH_HANDLED;
+    case 0x7f:
+    case 0x08:
+        if (ed->search_len > 0) {
+            ed->search[--ed->search_len] = 0;
+            editor_search_query(ed, prompt);
+        }
+        return SEARCH_HANDLED;
+    case '\r':
+    case '\n':
+        editor_search_accept(ed);
+        editor_redraw(ed, prompt, false);
+        return SEARCH_SUBMIT;
+    case '\t':
+    case 0x06: /* Ctrl+F */
+    case 0x05: /* Ctrl+E */
+        editor_search_accept(ed);
+        editor_redraw(ed, prompt, false);
+        return SEARCH_HANDLED;
+    default:
+        if (byte >= 0x20 && byte < 0x7f) {
+            if (ed->search_len + 1 < sizeof(ed->search)) {
+                ed->search[ed->search_len++] = (char)byte;
+                ed->search[ed->search_len] = 0;
+                editor_search_query(ed, prompt);
+            }
+            return SEARCH_HANDLED;
+        }
+        /* Other control keys and non-ASCII bytes leave the search and are
+         * handled normally (Ctrl+C still clears the line). */
+        editor_search_cancel(ed, prompt);
+        return SEARCH_PASS;
+    }
 }
 
 /* Clipboard text as UTF-8. False when the clipboard has no text. */
@@ -5381,6 +5587,10 @@ static bool ctrl_motion(const char *params)
 static void editor_escape_key(line_editor *ed, const char *params, char final,
                               const char *prompt)
 {
+    /* While the search shows a match instead of the line, arrow keys must not
+     * edit the hidden buffer. */
+    if (ed->search_active)
+        return;
     ed->tab_armed = false;
     ed->suggestion_dismissed = false;
 
@@ -5543,6 +5753,26 @@ static edit_action editor_feed(line_editor *ed, const char *prompt,
         }
     }
 
+    if (ed->search_active) {
+        search_action action;
+
+        /* Esc goes to the escape parser instead of the search: it starts a
+         * sequence (arrow keys) that is then consumed without touching the
+         * hidden line, or it is a lone Esc, which editor_dismiss turns into
+         * a cancel once the next byte (or the timeout) shows it is not. */
+        if (byte == 0x1b) {
+            ed->esc_state = 1;
+            ed->esc_len = 0;
+            return EDIT_NONE;
+        }
+        action = editor_search_key(ed, prompt, byte);
+        if (action == SEARCH_HANDLED)
+            return EDIT_NONE;
+        if (action == SEARCH_SUBMIT)
+            return byte == '\r' ? EDIT_SUBMIT_CR : EDIT_SUBMIT_LF;
+        /* SEARCH_PASS: the search ended; handle the byte normally. */
+    }
+
     if (ed->seq_need > 0) {
         if ((byte & 0xC0) == 0x80) {
             ed->seq[ed->seq_have++] = byte;
@@ -5692,6 +5922,9 @@ static edit_action editor_feed(line_editor *ed, const char *prompt,
     case 0x0c: /* Ctrl+L: clear the screen, keep the line */
         sink_write(ed->out, "\x1b[2J\x1b[H");
         editor_redraw(ed, prompt, true);
+        return EDIT_NONE;
+    case 0x12: /* Ctrl+R: incremental reverse history search */
+        editor_search_start(ed, prompt);
         return EDIT_NONE;
     default:
         break;

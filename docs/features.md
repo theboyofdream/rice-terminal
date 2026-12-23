@@ -57,6 +57,11 @@ mode and runs its own line editor on top of it.
   it; Esc dismisses it.
 - Up/Down recall history; it is persisted across runs and shared between
   rice instances. Failed commands are recalled but never suggested.
+- Reverse history search (`Ctrl+R`): starts an incremental search over the
+  history, drawn in place of the line under a `(reverse-i-search)` prompt.
+  Typing narrows the match, `Ctrl+R` again walks to older matches, Backspace
+  edits the query, Tab (or `Ctrl+F`) accepts the match for editing, Enter
+  accepts and runs it, and Esc or `Ctrl+G` cancels and keeps the line.
 - Tab completion: files and directories relative to the working directory,
   plus PATH executables for the first word. A unique match is inserted
   (directories get `\`), several matches extend to the longest common
@@ -308,7 +313,6 @@ journal = on
 - Subcommand-aware completion specs (beyond cached options and history).
 - Full-text documentation index (help searches the cached usage lines and
   options today).
-- History search (`Ctrl+R`).
 - A key bindings table (`[keys] action = key`).
 - Tab width (no prompt surface uses it yet).
 - Relocating the data directories beyond `RICE_SESSION_DIR`.

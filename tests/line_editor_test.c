@@ -698,6 +698,40 @@ int main(void)
         timeout_at = (size_t)-1;
     }
 
+    /* Ctrl+R incremental reverse history search */
+    router_history_count = 0;
+    router_history_add("git status", 10, true);
+    router_history_add("make check", 10, true);
+    router_history_add("git commit -m wip", 17, true);
+    run("ctrl+r enter runs newest", "\x12\r", "git commit -m wip", 0);
+    run("ctrl+r typed text narrows", "\x12git\r", "git commit -m wip", 0);
+    run("ctrl+r walks older matches", "\x12git\x12\r", "git status", 0);
+    /* backspacing the query re-searches from the newest entry: "check"
+     * matches only the older entry, "c" matches the newest one again */
+    run("ctrl+r backspace re-searches", "\x12" "check\x7f\x7f\x7f\x7f\r",
+        "git commit -m wip", 0);
+    run("ctrl+r tab accepts for editing", "\x12git\t!\r",
+        "git commit -m wip!", 0);
+    run("ctrl+r ctrl+f accepts for editing", "\x12git\x06!\r",
+        "git commit -m wip!", 0);
+    run("ctrl+r ctrl+g cancels", "abc\x12git\x07\r", "abc", 0);
+    run("ctrl+r esc cancels", "abc\x12git\x1b\r", "abc", 0);
+    run("ctrl+r no match keeps the line", "abc\x12zzz\r", "abc", 0);
+    {
+        char searched[4096];
+
+        read_one("\x12git", 0, searched, sizeof(searched));
+        if (!strstr(captured, "(reverse-i-search)")) {
+            printf("FAIL %-44s\n", "ctrl+r draws the search prompt");
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "ctrl+r draws the search prompt");
+        }
+    }
+    /* a command that failed is still searchable */
+    router_history_add("failed deploy", 13, false);
+    run("ctrl+r finds a failed command", "\x12" "failed\r", "failed deploy", 0);
+
     /* paste stash */
     run_paste("paste stash", "one\r\ntwo\r\nthree\r\n", 0, pasted, 3);
     run_paste("paste stash split chunks", "one\r\ntwo\r\nthree\r\n", 1,

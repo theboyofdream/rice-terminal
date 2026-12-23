@@ -90,9 +90,10 @@ rice --no-session           # run without recording anything
 ```
 
 The router prompt has its own line editor: arrows (Ctrl+Left/Right by word),
-Home/End, Delete, Ctrl+A/E/B/F/U/K/W/P/N/T/D/L, Ctrl+C to cancel the line,
-Ctrl+V to paste, and Tab completes file and directory paths relative to the
-working directory plus PATH commands for the first word. A unique match is
+Home/End, Delete, Ctrl+A/E/B/F/U/K/W/P/N/T/D/L, Ctrl+R for reverse history
+search, Ctrl+C to cancel the line, Ctrl+V to paste, and Tab completes file and
+directory paths relative to the working directory plus PATH commands for the
+first word. A unique match is
 inserted (directories get a trailing `\`), several matches first extend to
 their longest common prefix, and a second Tab with no typing in between
 lists the candidates, ranked by how often you use them. Matching entries of

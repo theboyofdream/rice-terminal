@@ -1273,12 +1273,18 @@ int rice_session_delete(const char *hint)
 
     {
         wchar_t root[1024];
+        wchar_t wide_id[64];
 
         session_root(root, RICE_ARRAY_LEN(root));
         rice_path_join(trash_root, RICE_ARRAY_LEN(trash_root), root, L".trash");
         SHCreateDirectoryExW(NULL, trash_root, NULL);
-        _snwprintf(trash, RICE_ARRAY_LEN(trash), L"%s\\%s.%lu", trash_root, id,
-                   (unsigned long)GetCurrentProcessId());
+        /* id is narrow: never hand it to a wide %s, which would read the
+         * bytes as UTF-16 and build a garbage path. */
+        if (!narrow_to_wide(id, wide_id, RICE_ARRAY_LEN(wide_id)))
+            return RICE_SESSION_ERR;
+        _snwprintf(trash, RICE_ARRAY_LEN(trash), L"%s\\%s.%lu", trash_root,
+                   wide_id, (unsigned long)GetCurrentProcessId());
+        trash[RICE_ARRAY_LEN(trash) - 1] = 0;
     }
     if (!MoveFileExW(dir, trash, MOVEFILE_REPLACE_EXISTING))
         return RICE_SESSION_ERR;

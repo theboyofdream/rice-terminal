@@ -41,7 +41,7 @@ void rice_config_defaults(rice_config *config)
     config->suggestion = true;
     config->syntax = true;
     config->fuzzy = true;
-    config->transitions = true;
+    config->transitions = false; /* empty-line ghost is opt-in */
     config->menu_rows = 8;
     config->menu_arrows = true;
     strcpy(config->prompt_format, "%cwd%> ");

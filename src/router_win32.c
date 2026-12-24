@@ -2326,8 +2326,8 @@ static bool is_drive_change(const char *line)
  * the most recent entry that extends the current line is shown after the
  * cursor as dim ghost text. Right at the end of the line accepts it, and it
  * is only drawn when it fits on the current row. Ctrl+R searches the history
- * incrementally: the match is drawn under a search prompt instead of the
- * line, and the line itself is left alone until the search is accepted.
+ * incrementally: the query sits on the prompt line and the matching commands
+ * are listed under it, with the line left alone until the search is accepted.
  * Esc closes the list, then the ghost, then clears the line, as cmd does.
  *
  * Known limits: display width counts codepoints, so wide (CJK) and combining
@@ -2396,7 +2396,10 @@ typedef struct {
     bool search_active; /* Ctrl+R incremental search is showing */
     char search[128];   /* the search query, never in buf */
     size_t search_len;
-    size_t search_at;   /* matched history entry, (size_t)-1 for none */
+    size_t search_hits[RICE_MENU_MAX]; /* matching entries, newest first */
+    int search_hit_count;
+    int search_sel;      /* highlighted hit, 0 = newest */
+    int search_last_col; /* column the last drawn list row ends at */
     dir_menu menu;
 } line_editor;
 
@@ -2952,21 +2955,6 @@ static bool history_contains(const char *entry, const char *query,
             return true;
     }
     return false;
-}
-
-/* The next older entry matching the query, starting below `from`; (size_t)-1
- * when there is none. */
-static size_t history_search_find(size_t from, const char *query,
-                                  size_t query_len)
-{
-    size_t i = from;
-
-    while (i > 0) {
-        i--;
-        if (history_contains(router_history[i], query, query_len))
-            return i;
-    }
-    return (size_t)-1;
 }
 
 /* Decides what ghost text the current line shows. Visual only: nothing here
@@ -4140,6 +4128,70 @@ static int editor_draw_menu(line_editor *ed, int below)
     return drawn;
 }
 
+/* One history match row: two spaces, the entry (control bytes as spaces,
+ * cut to the terminal width) and a trailing space. The selected row is
+ * reverse video: it is the line Enter will run. Returns the row width. */
+static int editor_search_row(line_editor *ed, int index)
+{
+    const char *entry = router_history[ed->search_hits[index]];
+    size_t len = strlen(entry);
+    char text[RICE_ROUTER_HISTORY_LINE];
+    size_t used = 0;
+    size_t i = 0;
+    int columns = 0;
+    int limit = ed->cols - 3;
+
+    if (limit < 1)
+        limit = 1;
+    while (i < len && columns < limit) {
+        size_t step = utf8_step(entry, len, i);
+        unsigned char c = (unsigned char)entry[i];
+
+        if (c < 0x20 || c == 0x7f) {
+            text[used++] = ' ';
+            i++;
+        } else {
+            memcpy(text + used, entry + i, step - i);
+            used += step - i;
+            i = step;
+        }
+        columns++;
+    }
+    if (index == ed->search_sel)
+        sink_printf(ed->out, "\x1b[7m  %.*s \x1b[0m\x1b[K", (int)used, text);
+    else {
+        sink_color(ed->out, router_cfg()->color_menu);
+        sink_printf(ed->out, "  %.*s \x1b[0m\x1b[K", (int)used, text);
+    }
+    return columns + 3;
+}
+
+/* Draws the matching history entries under the search prompt, newest
+ * first, scrolled so the selection is visible. Returns the rows drawn. */
+static int editor_draw_search(line_editor *ed, int below)
+{
+    int visible = below;
+    int top;
+    int i;
+    int drawn = 0;
+
+    ed->search_last_col = 0;
+    if (ed->search_hit_count == 0)
+        return 0;
+    if (visible > ed->search_hit_count)
+        visible = ed->search_hit_count;
+    if (visible > router_cfg()->menu_rows)
+        visible = router_cfg()->menu_rows;
+    if (visible < 1)
+        return 0;
+    top = ed->search_sel >= visible ? ed->search_sel - visible + 1 : 0;
+    for (i = top; i < ed->search_hit_count && drawn < visible; i++, drawn++) {
+        sink_write(ed->out, "\r\n");
+        ed->search_last_col = editor_search_row(ed, i);
+    }
+    return drawn;
+}
+
 static void wrap_pos(int width, int cols, int *row, int *col)
 {
     if (width <= 0) {
@@ -4222,24 +4274,24 @@ static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
     size_t len = ed->len;
     size_t cursor = ed->cursor;
     int prompt_cols = ed->prompt_cols;
+    int search_cursor = -1; /* caret column inside the search query */
     int total;
     int cur;
 
     if (ed->search_active) {
-        const char *match = ed->search_at < router_history_count
-                                ? router_history[ed->search_at]
-                                : "";
-        bool failed = ed->search_at >= router_history_count &&
-                      ed->search_len > 0;
+        bool failed = ed->search_hit_count == 0 && ed->search_len > 0;
 
         snprintf(search_prompt, sizeof(search_prompt),
                  "(%sreverse-i-search)`%s': ", failed ? "failed " : "",
                  ed->search);
         shown = search_prompt;
         prompt_cols = utf8_columns(shown, strlen(shown));
-        text = match;
-        len = strlen(match);
-        cursor = len;
+        text = "";
+        len = 0;
+        cursor = 0;
+        /* The caret belongs right after the query, inside the backticks:
+         * the closing `': ` after it is prompt furniture, not input. */
+        search_cursor = prompt_cols - 3;
         ed->suggestion_len = 0;
     } else {
         editor_update_suggestion(ed);
@@ -4248,6 +4300,8 @@ static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
     }
     total = prompt_cols + utf8_columns(text, len);
     cur = prompt_cols + utf8_columns(text, cursor);
+    if (search_cursor >= 0)
+        cur = search_cursor;
     wrap_pos(ed->drawn_abs, ed->cols, &old_row, &old_col);
     {
         /* Where the prompt starts on screen, so the list knows how many
@@ -4286,21 +4340,30 @@ static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
     wrap_pos(cur, ed->cols, &cur_row, &cur_col);
     below = ed->rows - prompt_row - end_row - 1;
     {
-        int extra = editor_draw_menu(ed, below);
+        int extra = ed->search_active ? editor_draw_search(ed, below)
+                                      : editor_draw_menu(ed, below);
         int footer = 0;
         int last_row;
         int last_col;
 
         /* The usage hint sits under the line, never under the list: the
          * list rows are repainted in place and must stay the last thing
-         * drawn. Only one row is used, and only when one is free. */
+         * drawn. The "Syntax:" header takes a row of its own when one is
+         * free; with a single row left the usage line is shown alone. */
         if (!ed->menu.open && !ed->search_active && ed->syntax_len &&
             below - extra >= 1) {
             sink_write(ed->out, "\r\n");
             sink_color(ed->out, router_cfg()->color_hint);
+            if (below - extra >= 2) {
+                /* Erase the row tail: the previous frame may have drawn a
+                 * longer menu or syntax row here. */
+                sink_write(ed->out, "Syntax:\x1b[K\r\n");
+                footer = 2;
+            } else {
+                footer = 1;
+            }
             sink_raw(ed->out, ed->syntax, ed->syntax_len);
             sink_write(ed->out, "\x1b[0m");
-            footer = 1;
         }
         /* Column where the painted frame really ends: the hint's row, the
          * list's last row, or the line plus the ghost text after it. */
@@ -4308,7 +4371,8 @@ static void editor_redraw(line_editor *ed, const char *prompt, bool fresh)
         last_col = footer
                        ? utf8_columns(ed->syntax, ed->syntax_len)
                        : extra
-                             ? ed->menu.last_col
+                             ? (ed->search_active ? ed->search_last_col
+                                                  : ed->menu.last_col)
                              : end_col + (ed->suggestion_len
                                               ? utf8_columns(ed->suggestion,
                                                              ed->suggestion_len)
@@ -4454,69 +4518,92 @@ static void editor_insert(line_editor *ed, const char *text, size_t len)
 /* history search (Ctrl+R)                                           */
 /* ---------------------------------------------------------------- */
 
-/* The match is drawn in place of the line, so buf stays untouched until the
- * search is accepted; cancelling needs no saved copy. */
+/* The query is drawn on the prompt line and the matches are listed under
+ * it, newest first; buf stays untouched until a match is accepted, so
+ * cancelling needs no saved copy. */
 
-static void editor_search_query(line_editor *ed, const char *prompt)
+/* Refills the hit list for the query, newest first. A new query starts over
+ * at the newest match. */
+static void editor_search_filter(line_editor *ed, bool reset)
 {
-    ed->search_at = history_search_find(router_history_count, ed->search,
-                                        ed->search_len);
-    if (ed->search_at == (size_t)-1 && ed->search_len)
-        editor_beep(ed);
-    editor_redraw(ed, prompt, false);
+    size_t i;
+
+    ed->search_hit_count = 0;
+    for (i = router_history_count;
+         i > 0 && ed->search_hit_count < (int)RICE_MENU_MAX; i--) {
+        if (history_contains(router_history[i - 1], ed->search, ed->search_len))
+            ed->search_hits[ed->search_hit_count++] = i - 1;
+    }
+    if (reset)
+        ed->search_sel = 0;
+    if (ed->search_sel >= ed->search_hit_count)
+        ed->search_sel = ed->search_hit_count - 1;
+    if (ed->search_sel < 0)
+        ed->search_sel = 0;
 }
 
-static void editor_search_next(line_editor *ed, const char *prompt)
+/* Moves the selection through the list: +1 is older (down), -1 newer. */
+static void editor_search_move(line_editor *ed, int delta, const char *prompt)
 {
-    size_t from = ed->search_at == (size_t)-1 ? router_history_count
-                                              : ed->search_at;
-    size_t found = history_search_find(from, ed->search, ed->search_len);
+    int next = ed->search_sel + delta;
 
-    if (found == (size_t)-1) {
-        /* Keep the current match, like readline, and just complain. */
+    if (ed->search_hit_count == 0 || next < 0 ||
+        next >= ed->search_hit_count) {
         editor_beep(ed);
         return;
     }
-    ed->search_at = found;
+    ed->search_sel = next;
+    editor_redraw(ed, prompt, false);
+}
+
+static void editor_search_query(line_editor *ed, const char *prompt)
+{
+    editor_search_filter(ed, true);
+    if (ed->search_hit_count == 0 && ed->search_len)
+        editor_beep(ed);
     editor_redraw(ed, prompt, false);
 }
 
 static void editor_search_start(line_editor *ed, const char *prompt)
 {
-    if (!ed->search_active) {
-        ed->search_active = true;
-        ed->search_len = 0;
-        ed->search[0] = 0;
-        ed->search_at = (size_t)-1;
-        ed->menu.open = false;
-        ed->suggestion_len = 0;
+    if (ed->search_active) {
+        editor_search_move(ed, 1, prompt);
+        return;
     }
-    editor_search_next(ed, prompt);
+    ed->search_active = true;
+    ed->search_len = 0;
+    ed->search[0] = 0;
+    ed->search_sel = 0;
+    ed->menu.open = false;
+    ed->suggestion_len = 0;
+    editor_search_filter(ed, true);
+    editor_redraw(ed, prompt, false);
 }
 
 static void editor_search_accept(line_editor *ed)
 {
-    size_t len;
+    if (ed->search_hit_count > 0) {
+        size_t at = ed->search_hits[ed->search_sel];
+        const char *match = router_history[at];
+        size_t len = strlen(match);
 
-    if (ed->search_at < router_history_count) {
-        const char *match = router_history[ed->search_at];
-
-        len = strlen(match);
         if (len > ed->cap - 1)
             len = ed->cap - 1;
         editor_replace(ed, 0, ed->len, match, len);
-        ed->hist_index = ed->search_at;
+        ed->hist_index = at;
     }
     ed->search_active = false;
     ed->search_len = 0;
-    ed->search_at = (size_t)-1;
+    ed->search_hit_count = 0;
+    ed->search_sel = 0;
 }
 
 static void editor_search_cancel(line_editor *ed, const char *prompt)
 {
     ed->search_active = false;
     ed->search_len = 0;
-    ed->search_at = (size_t)-1;
+    ed->search_hit_count = 0;
+    ed->search_sel = 0;
     editor_redraw(ed, prompt, false);
 }
 
@@ -4536,7 +4623,7 @@ static search_action editor_search_key(line_editor *ed, const char *prompt,
                        (byte == 0x7f || byte == 0x08));
 
     if (next_match) {
-        editor_search_next(ed, prompt);
+        editor_search_move(ed, 1, prompt);
         return SEARCH_HANDLED;
     }
     switch (byte) {
@@ -6294,10 +6381,15 @@ static void editor_escape_key(line_editor *ed, const char *params, char final,
     const char *name = NULL;
     int slot;
 
-    /* While the search shows a match instead of the line, arrow keys must not
-     * edit the hidden buffer. */
-    if (ed->search_active)
+    /* While the search list shows, Up/Down walk it; other sequences do
+     * nothing so they cannot edit the hidden line. */
+    if (ed->search_active) {
+        if (final == 'A')
+            editor_search_move(ed, -1, prompt);
+        else if (final == 'B')
+            editor_search_move(ed, 1, prompt);
         return;
+    }
     ed->tab_armed = false;
     ed->suggestion_dismissed = false;
 

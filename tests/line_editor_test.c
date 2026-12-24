@@ -706,6 +706,9 @@ int main(void)
     run("ctrl+r enter runs newest", "\x12\r", "git commit -m wip", 0);
     run("ctrl+r typed text narrows", "\x12git\r", "git commit -m wip", 0);
     run("ctrl+r walks older matches", "\x12git\x12\r", "git status", 0);
+    run("ctrl+r down walks the list", "\x12git\x1b[B\r", "git status", 0);
+    run("ctrl+r up returns to newest", "\x12git\x1b[B\x1b[A\r",
+        "git commit -m wip", 0);
     /* backspacing the query re-searches from the newest entry: "check"
      * matches only the older entry, "c" matches the newest one again */
     run("ctrl+r backspace re-searches", "\x12" "check\x7f\x7f\x7f\x7f\r",
@@ -721,11 +724,24 @@ int main(void)
         char searched[4096];
 
         read_one("\x12git", 0, searched, sizeof(searched));
-        if (!strstr(captured, "(reverse-i-search)")) {
-            printf("FAIL %-44s\n", "ctrl+r draws the search prompt");
+        if (!strstr(captured, "(reverse-i-search)") ||
+            !strstr(captured, "git commit -m wip") ||
+            !strstr(captured, "git status")) {
+            printf("FAIL %-44s\n", "ctrl+r lists the matches");
             failures++;
         } else {
-            printf("ok   %-44s\n", "ctrl+r draws the search prompt");
+            printf("ok   %-44s\n", "ctrl+r lists the matches");
+        }
+        /* The caret sits right after the typed query, inside the
+         * backticks: "(reverse-i-search)`git" is 22 columns. */
+        scr_clear();
+        scr_feed(captured, captured_len);
+        if (scr_y != 0 || scr_x != 22) {
+            printf("FAIL %-44s cursor %d,%d\n", "ctrl+r caret after query",
+                   scr_x, scr_y);
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "ctrl+r caret after query");
         }
     }
     /* a command that failed is still searchable */
@@ -1019,11 +1035,23 @@ int main(void)
         LeaveCriticalSection(&syntax_lock);
 
         read_one("faketool x", 0, line, sizeof(line));
-        if (!strstr(captured, "\r\n\x1b[90mfaketool [options] <file>")) {
+        if (!strstr(captured,
+                    "\r\n\x1b[90mSyntax:\x1b[K\r\nfaketool [options] <file>")) {
             printf("FAIL %-44s\n", "syntax hint under the line");
             failures++;
         } else {
             printf("ok   %-44s\n", "syntax hint under the line");
+        }
+        /* One row left under the prompt: the usage line alone, no header. */
+        console_row = 23;
+        read_one("faketool x", 0, line, sizeof(line));
+        console_row = 0;
+        if (!strstr(captured, "\r\n\x1b[90mfaketool [options] <file>") ||
+            strstr(captured, "Syntax:")) {
+            printf("FAIL %-44s\n", "syntax hint without room for the header");
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "syntax hint without room for the header");
         }
         /* the hint row is painted below, but the cursor must come back to
          * the end of the input: 6 prompt columns + 10 typed */
@@ -1035,6 +1063,47 @@ int main(void)
             failures++;
         } else {
             printf("ok   %-44s\n", "syntax hint keeps cursor");
+        }
+
+        /* The header row reuses the row the command menu just occupied:
+         * its tail must be erased or menu characters survive next to the
+         * header ("Syntax:c"). Typing "fakeone" opens the menu, the space
+         * closes it and the hint takes the rows over. */
+        {
+            wchar_t saved[32768];
+            DWORD got = GetEnvironmentVariableW(L"PATH", saved,
+                                                RICE_ARRAY_LEN(saved));
+            char row1[SCR_COLS + 1];
+            int x;
+
+            EnterCriticalSection(&syntax_lock);
+            strcpy(syntax_cache[syntax_count].name, "fakeone");
+            strcpy(syntax_cache[syntax_count].syntax, "fakeone [opts]");
+            syntax_cache[syntax_count].flags[0] = 0;
+            syntax_cache[syntax_count].docs[0] = 0;
+            syntax_cache[syntax_count].state = 2;
+            syntax_count++;
+            LeaveCriticalSection(&syntax_lock);
+            SetEnvironmentVariableW(L"PATH", cmd_dir);
+            trie_built = false;
+            read_one("fakeone ", 0, line, sizeof(line));
+            if (got)
+                SetEnvironmentVariableW(L"PATH", saved);
+            else
+                SetEnvironmentVariableW(L"PATH", NULL);
+            scr_clear();
+            scr_feed(captured, captured_len);
+            memcpy(row1, scr[1], SCR_COLS);
+            row1[SCR_COLS] = 0;
+            for (x = SCR_COLS - 1; x >= 0 && row1[x] == ' '; x--)
+                row1[x] = 0;
+            if (strcmp(row1, "Syntax:") != 0) {
+                printf("FAIL %-44s row1 \"%s\"\n",
+                       "syntax header erases the menu row", row1);
+                failures++;
+            } else {
+                printf("ok   %-44s\n", "syntax header erases the menu row");
+            }
         }
 
         read_one("othercmd", 0, line, sizeof(line));
@@ -1745,6 +1814,24 @@ int main(void)
         transition_seq = 0;
         transitions_loaded = true;
         last_command[0] = 0;
+        /* Off by default: an untouched line shows no ghost. */
+        transitions_record("git", 3);
+        transitions_record("status", 6);
+        transitions_record("git", 3);
+        transitions_record("status", 6);
+        transitions_record("git", 3);
+        read_one("", 0, line, sizeof(line));
+        if (strstr(captured, "status")) {
+            printf("FAIL %-44s\n", "no empty-line ghost by default");
+            failures++;
+        } else {
+            printf("ok   %-44s\n", "no empty-line ghost by default");
+        }
+        /* Opt in, then the learned pair is offered on the empty line. */
+        router_config.transitions = true;
+        last_command[0] = 0;
+        transition_count = 0;
+        transition_seq = 0;
         transitions_record("git", 3);
         transitions_record("status", 6);
         transitions_record("git", 3);
@@ -1759,6 +1846,7 @@ int main(void)
             printf("ok   %-44s\n", "empty ghost keeps the cursor");
         }
         run("transition ghost on empty line", "\x1b[C\r", "status", 0);
+        router_config.transitions = false;
         last_command[0] = 0;
         transition_count = 0;
         transition_seq = 0;

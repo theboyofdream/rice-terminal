@@ -6,7 +6,7 @@
  *   suggestion = on       inline history ghost
  *   syntax     = on       usage hint under the line
  *   fuzzy      = on       fuzzy command matching
- *   transitions= on       next-command ghost from command history
+ *   transitions= off      next-command ghost on an empty line (opt-in)
  *   menu_rows  = 8        rows the suggestion list shows
  *   menu_arrows = on      left/right navigate the open list (yazi-style)
  *   format     = %cwd%>   prompt segments: %cwd% %exit% %dur% %time% %git%

@@ -60,11 +60,13 @@ mode and runs its own line editor on top of it.
   it; Esc dismisses it.
 - Up/Down recall history; it is persisted across runs and shared between
   rice instances. Failed commands are recalled but never suggested.
-- Reverse history search (`Ctrl+R`): starts an incremental search over the
-  history, drawn in place of the line under a `(reverse-i-search)` prompt.
-  Typing narrows the match, `Ctrl+R` again walks to older matches, Backspace
-  edits the query, Tab (or `Ctrl+F`) accepts the match for editing, Enter
-  accepts and runs it, and Esc or `Ctrl+G` cancels and keeps the line.
+- Reverse history search (`Ctrl+R`): the query sits on the prompt line
+  under a `(reverse-i-search)` label, caret right after the query, and the
+  matching commands are listed under it, newest first with the selection
+  highlighted. Typing narrows the
+  list, Up/Down (or `Ctrl+R` for older) move the selection, Backspace edits
+  the query, Tab (or `Ctrl+F`) accepts the match for editing, Enter accepts
+  and runs it, and Esc or `Ctrl+G` cancels and keeps the line.
 - Tab completion: files and directories relative to the working directory,
   plus PATH executables for the first word. A unique match is inserted
   (directories get `\`), several matches extend to the longest common
@@ -93,7 +95,8 @@ mode and runs its own line editor on top of it.
 - Completion candidates are ranked by usage: exact prefix first, then use
   count, then recency. Usage counters persist in `config\usage`.
 - Syntax hint: the usage line of the first command word is shown dim under
-  the prompt, from a cache in `config\syntax`. Entries are filled
+  the prompt, under a `Syntax:` header when a second row is free, from a
+  cache in `config\syntax`. Entries are filled
   automatically in the background the first time a command runs; `cmd` and
   the available `pwsh` are seeded at startup. Sources: `-h`, `--help`, `/?`
   for programs; `/?` and `help` for cmd words; `Get-Command -Syntax` and
@@ -105,7 +108,8 @@ mode and runs its own line editor on top of it.
   help.
 - Next-command suggestion: on an empty line the ghost text offers what
   usually followed the last command, learned from command pairs in
-  `config\transitions`. Toggle with `[prompt] transitions`.
+  `config\transitions`. Opt in with `[prompt] transitions = on` (off by
+  default, so an untouched line shows no hint).
 - Prompt format with segments: `%cwd%`, `%exit%` (last exit code), `%dur%`
   (last duration), `%time%` (clock), `%git%` (branch); default `%cwd%> `.
 - History toggles: ring size, dedupe, and whether failed commands may be
@@ -242,7 +246,7 @@ with `#` or `;`):
 suggestion  = on    ; inline history ghost
 syntax      = on    ; usage hint under the line
 fuzzy       = on    ; fuzzy command matching
-transitions = on    ; next-command ghost from command history
+transitions = off   ; next-command ghost on an empty line (opt-in)
 menu_rows   = 8     ; rows the suggestion list shows
 menu_arrows = on    ; left/right navigate the open list (yazi-style)
 format      = %cwd%> ; segments: %cwd% %exit% %dur% %time% %git%

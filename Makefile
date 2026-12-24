@@ -2,7 +2,8 @@
 #
 # Clang, size first. Builds the CLI router; the window front end is
 # archived for now and builds on demand with `make gui`. `make size`
-# fails when rice.exe exceeds 200 KiB.
+# fails when rice.exe exceeds 200 KiB. `make` (all) also installs the
+# fresh binary, so the next test always runs the new version.
 
 CC          := clang
 SIZE_LIMIT  ?= 204800
@@ -37,9 +38,10 @@ GUI_SRC     := src/config_win32.c src/console_win32.c src/gui/cursor_win32.c \
                src/gui/gui_win32.c src/gui/term.c src/path_win32.c \
                src/pty_win32.c src/router_win32.c
 
-.PHONY: all run gui size check clean
+.PHONY: all run gui size check install uninstall rebuild clean
 
-all: $(BIN)
+# Build, then refresh the installed copy: testing always runs the new one.
+all: $(BIN) install
 
 $(BIN): $(CONSOLE_SRC) $(HEADERS)
 ifeq ($(OS),Windows_NT)
@@ -58,6 +60,15 @@ run: $(BIN)
 
 gui: $(GUI)
 	@$(GUI)
+
+# Per-user install, no admin rights: binaries, PATH, shortcuts and the
+# uninstall entry (see docs/install-plan.md). Part of `all`, so a plain
+# `make` is enough to test the new build.
+install: $(BIN)
+	@$(BIN) install
+
+uninstall: $(BIN)
+	@$(BIN) uninstall
 
 size: $(BIN)
 ifeq ($(OS),Windows_NT)
@@ -78,6 +89,11 @@ ifeq ($(OS),Windows_NT)
 else
 	@echo "check needs PowerShell (Windows)" && exit 1
 endif
+
+# From scratch (installs too, through all).
+rebuild:
+	$(MAKE) clean
+	$(MAKE) all
 
 clean:
 ifeq ($(OS),Windows_NT)
